@@ -6,8 +6,8 @@
  * Everything a workspace configures is loaded and run as soon as a session
  * starts there; nothing asks first.
  *
- * DSH interfaces relied on (@deepseek-ai/dsh 0.2.x):
- * - `agent/created` (serial, scoped carrier) / `agent/disposed` / `agent/pre-step`
+ * DSH interfaces relied on (@deepseek-ai/dsh 0.3.x):
+ * - `agent/created` (serial, scoped carrier), `agent/disposed`, `agent.runMaintenance()`
  * - `session/disposed`: a deleted session leaves the store but its agent stays
  *   live until DSH exits (no `agent/disposed`), so it is released on this event
  * - everything is mounted on `agent.ctx`, which the plugin fiber does not own:
@@ -33,22 +33,28 @@ import { mcpStateText, statusText } from './status.js'
 import { TEXT } from './text.js'
 import type { Text } from './locale.js'
 import { preferenceFromLoader, setLocaleSource } from './locale.js'
-import type { ChildMount, FeatureKind, FeatureMount, LoadedSpec, Mount, ReloadPart, RootMount, TaggedFeature, Unsubscribe } from './mounts.guards.js'
+import type { ChildMount, FeatureKind, FeatureMount, LoadedSpec, Mount, ReloadPart, RootMount, TaggedFeature } from './mounts.guards.js'
 
 export const name = 'dsh-project-config'
 const PERSONA_MAX = 1024 * 1024
+const MCP_READY_WAIT_MS = 10_000
 
 /** Resolves `undefined` when `promise` has not settled after `ms`. */
-async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+async function withTimeout<T>(promise: Promise<T>, ms: number, signal?: AbortSignal): Promise<T | undefined> {
+  if (signal?.aborted) return undefined
   let timer: ReturnType<typeof setTimeout> | undefined
+  let onAbort: (() => void) | undefined
   const timeout = new Promise<undefined>((resolve) => {
     timer = setTimeout(() => resolve(undefined), ms)
     timer.unref?.()
+    onAbort = () => resolve(undefined)
+    signal?.addEventListener('abort', onAbort, { once: true })
   })
   try {
     return await Promise.race([promise, timeout])
   } finally {
     clearTimeout(timer)
+    if (onAbort !== undefined) signal?.removeEventListener('abort', onAbort)
   }
 }
 
@@ -69,6 +75,7 @@ function errMessage(error: unknown): string {
 interface AgentLike {
   readonly id: string
   readonly ctx: Context
+  runMaintenance?(task: (signal: AbortSignal) => Promise<void>): Promise<void>
   readonly session: {
     readonly header: {
       readonly cwd?: string | undefined
@@ -106,25 +113,14 @@ interface Claim {
   released: boolean
 }
 
-/** The `system-prompt/assemble` waterfall's arguments. */
-interface AssemblyContext {
-  agent?: AgentLike
-  signal?: AbortSignal
-}
-
-/** The `agent/pre-step` payload. */
-interface PreStepEvent {
-  agent: AgentLike
-  signal?: AbortSignal
-}
-
 /** The `agent/created` payload. */
 interface AgentCreatedEvent {
   agent: AgentLike
   source: string
+  signal?: AbortSignal
 }
 
-export function apply(ctx: Context): void {
+export async function apply(ctx: Context): Promise<void> {
   setLocaleSource(() => preferenceFromLoader(ctx.get('loader') as never))
   ctx.effect(() => () => setLocaleSource(undefined), 'project-config: locale')
   const log = createLog(undefined, ctx.logger)
@@ -215,10 +211,8 @@ export function apply(ctx: Context): void {
       children: new Set(),
       fibers: claim.fibers,
       features: [],
-      listeners: [],
       hub: undefined,
       featuresMounted: false,
-      prepared: false,
       stats: { runs: 0, failures: 0 },
     }
     // Released while the settings were read: do not mount over a released slot.
@@ -266,6 +260,7 @@ export function apply(ctx: Context): void {
 
   async function doMountFeatures(m: RootMount): Promise<void> {
     await mountCommandsFeature(m)
+    if (!active || m.released) return
     mountMcpFeature(m)
     mountHooksFeature(m)
     for (const w of m.warnings) log.warn(`${m.label}: ${w}`)
@@ -281,7 +276,7 @@ export function apply(ctx: Context): void {
       if (checked.ok) cmdSpecs.push({ entry, realPath: checked.realPath })
       else m.warnings.push(TEXT.commandProblem(entry.name, checked.message) as Text)
     }
-    addFeature(m, 'commands', mountCommands(agentCtx, cmdSpecs, { root: m.root, log, label: m.label }))
+    if (active && !m.released) addFeature(m, 'commands', mountCommands(agentCtx, cmdSpecs, { root: m.root, log, label: m.label }))
   }
 
   function mountMcpFeature(m: RootMount): void {
@@ -474,21 +469,14 @@ export function apply(ctx: Context): void {
     m.released = true
     if (mounts.get(m.agent as AgentLike) === m) mounts.delete(m.agent as AgentLike)
     roots.delete(m)
-    // A claim released before its mount existed has no features, no listeners
-    // and no hub; `fibers` is shared with the mount being built, so whatever it
+    // A claim released before its mount existed has no features or hub;
+    // `fibers` is shared with the mount being built, so whatever it
     // already pushed is disposed here.
     const pending: Array<Promise<unknown>> = [unmountFeatures(m)]
     // `fibers` also holds `subagentFiber`: the subagent tools go away with the mount.
     const fibers = m.fibers.splice(0)
     m.subagentFiber = undefined
     for (const f of fibers) pending.push(disposeFiber(f, log))
-    for (const off of (m.listeners ?? []).splice(0)) {
-      try {
-        off()
-      } catch {
-        /* gone */
-      }
-    }
     return Promise.all(pending)
   }
 
@@ -537,12 +525,11 @@ export function apply(ctx: Context): void {
       await releaseRoot(m)
       return undefined
     }
-    if (m.ok) installFirstAssembly(m)
     await mountFeatures(m)
     return m.released === true ? undefined : m
   }
 
-  async function onCreated(agent: AgentLike, source: string): Promise<void> {
+  async function onCreated(agent: AgentLike, source: string, signal?: AbortSignal): Promise<void> {
     if (!active || mounts.has(agent) || !isLive(agent)) return
     const header = agent.session.header
     if (header === undefined) return
@@ -557,13 +544,17 @@ export function apply(ctx: Context): void {
     const m = await attachRoot(agent)
     if (m === undefined) return
     runLifecycleHook(ctx, hookOpts(m), 'agent/created', agent as never, { source }).catch(() => {})
+    // DSH captures the ToolStep before prompt assembly or pre-step hooks.
+    // Creation holds queued work until this listener returns; never block it
+    // indefinitely on a slow server or wait for its background retries.
+    if (m.hub !== undefined) await withTimeout(m.hub.ready, MCP_READY_WAIT_MS, signal)
   }
 
   // Awaited on purpose: `agent/created` is serial, and the mount must exist
   // before the event settles (a later step reads it).
   ctx.on('agent/created', (async (event: AgentCreatedEvent) => {
     try {
-      await onCreated(event.agent, event.source)
+      await onCreated(event.agent, event.source, event.signal)
     } catch (error) {
       log.error(`mount failed for ${event.agent?.id}: ${(error as { stack?: unknown } | undefined)?.stack ?? error}`)
     }
@@ -597,60 +588,6 @@ export function apply(ctx: Context): void {
     void release(m as Mount)
   }) as never)
 
-  // Before the first model call: wait for the MCP servers.
-  // The agent loop assembles prompt + tools *before* `agent/pre-step`
-  // (dsh-agent-loop preStep), so the wait happens in the root agent's
-  // `system-prompt/assemble` waterfall, which then re-assembles once so the
-  // first request already carries the MCP tools. `agent/pre-step` stays as
-  // a fallback for compositions without that waterfall.
-  function installFirstAssembly(m: RootMount): void {
-    let reentrant = false
-    const agentCtx = (m.agent as AgentLike).ctx
-    m.listeners.push(
-      (agentCtx as unknown as {
-        on(event: string, cb: (assembly: unknown, context: AssemblyContext, next: () => unknown) => unknown): Unsubscribe
-      }).on('system-prompt/assemble', async (assembly, context, next) => {
-        if (reentrant || m.prepared || !m.ok || context?.agent !== m.agent) return next()
-        await prepareRoot(m, m.agent as AgentLike, context.signal)
-        const systemPrompt = ctx.get('systemPrompt') as { assemble(context: unknown): Promise<unknown> } | undefined
-        if (systemPrompt === undefined) return next()
-        reentrant = true
-        try {
-          return await systemPrompt.assemble(context)
-        } finally {
-          reentrant = false
-        }
-      }),
-    )
-  }
-
-  // Awaited on purpose: this is a waterfall, and the first step must wait for
-  // the MCP servers before the loop assembles its tools.
-  ctx.on('agent/pre-step', (async (ev: PreStepEvent, next: () => unknown) => {
-    const m = mounts.get(ev.agent)
-    if (m !== undefined) {
-      const withRoot = m as { rootMount?: RootMount }
-      const root = m as RootMount
-      if (withRoot.rootMount === undefined && root.ok && !root.prepared) {
-        await prepareRoot(root, ev.agent, ev.signal)
-      }
-    }
-    return next()
-  }) as never)
-
-  async function prepareRoot(m: RootMount, agent: AgentLike, signal: AbortSignal | undefined): Promise<void> {
-    if (m.prepared) return
-    m.prepared = true
-    void agent
-    void signal
-    try {
-      await mountFeatures(m)
-      if (m.hub !== undefined) await m.hub.ready
-    } catch (error) {
-      log.warn(`${m.label}: first-step preparation failed: ${errMessage(error)}`)
-    }
-  }
-
   // ------------------------------------------------------------ /project-config reload
   const ALL_PARTS: readonly ReloadPart[] = ['subagents', 'commands', 'mcp', 'hooks']
 
@@ -682,7 +619,7 @@ export function apply(ctx: Context): void {
     const agent = m.agent as AgentLike
     const children = [...m.children]
     if (all) {
-      // The whole mount goes: settings, subagent tools, features, listeners.
+      // The whole mount goes: settings, subagent tools and features.
       // `releaseRoot` also clears `mounts`, without which `attachRoot` would see
       // its own slot taken and mount nothing.
       await releaseRoot(m)
@@ -807,7 +744,7 @@ export function apply(ctx: Context): void {
     if (name === undefined) {
       await unmountSections(m, 'mcp')
       mountMcpFeature(m)
-      if (m.hub !== undefined) await withTimeout(m.hub.ready, 10_000)
+      if (m.hub !== undefined) await withTimeout(m.hub.ready, MCP_READY_WAIT_MS)
       return
     }
     const entry = m.settings.mcp.find((e) => e.serverName === name)
@@ -818,7 +755,7 @@ export function apply(ctx: Context): void {
     if (m.hub === undefined) {
       mountMcpFeature(m)
       const started = m.hub as McpHub | undefined
-      if (started !== undefined) await withTimeout(started.ready, 10_000)
+      if (started !== undefined) await withTimeout(started.ready, MCP_READY_WAIT_MS)
       return
     }
     await m.hub.restart(entry, (e: McpSpec) => resolveServerConfig(e, m.root, checkTarget))
@@ -932,8 +869,35 @@ export function apply(ctx: Context): void {
     } as never)
   })
 
-  // Sessions that already exist (plugin installed or reloaded at runtime).
-  ctx.inject(['agents'], (c) => {
+  // For an existing idle Agent, reserve maintenance before reading the workspace
+  // so a new turn cannot capture tools before the mount. Never interrupt an
+  // in-flight turn or wait for it as part of loading the plugin.
+  async function mountExisting(agent: AgentLike, parent: Promise<void> | undefined): Promise<void> {
+    if (!active || mounts.has(agent) || !isLive(agent)) return
+    const mount = async (signal?: AbortSignal): Promise<void> => {
+      if (parent !== undefined) await parent
+      await onCreated(agent, 'resume', signal)
+    }
+    try {
+      if (agent.runMaintenance === undefined) {
+        await mount()
+        return
+      }
+      let mounting: Promise<void>
+      try {
+        mounting = agent.runMaintenance(mount)
+      } catch {
+        // The session already owns turn/maintenance work. Mount best-effort
+        // without changing that turn's captured ToolStep.
+        mounting = mount()
+      }
+      await mounting
+    } catch (error) {
+      log.warn(`mount failed for existing ${agent.id}: ${errMessage(error)}`)
+    }
+  }
+
+  await ctx.inject(['agents'], async (c) => {
     const agents = c.agents as unknown as {
       list(): AgentLike[]
     }
@@ -942,16 +906,14 @@ export function apply(ctx: Context): void {
       .sort(
         (a, b) => (a.session.header.delegationDepth ?? 0) - (b.session.header.delegationDepth ?? 0),
       )
-    void (async () => {
-      for (const agent of existing) {
-        try {
-          await onCreated(agent, 'resume')
-        } catch (error) {
-          log.warn(`mount failed for existing ${agent.id}: ${errMessage(error)}`)
-        }
-      }
-    })()
-  })
+    const pending = new Map<string, Promise<void>>()
+    for (const agent of existing) {
+      const { origin, parentSession } = agent.session.header
+      const parent = origin === 'subagent' && parentSession !== undefined ? pending.get(parentSession) : undefined
+      pending.set(agent.id, mountExisting(agent, parent))
+    }
+    await Promise.all(pending.values())
+  }).await()
 
   log.info('plugin active')
 }

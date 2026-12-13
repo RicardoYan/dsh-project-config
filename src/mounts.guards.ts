@@ -40,9 +40,6 @@ export interface TaggedFeature {
 /** One section `/project-config reload <part>` re-mounts on its own. */
 export type ReloadPart = 'subagents' | FeatureKind
 
-/** One listener registered on a session scope, removed on release. */
-export type Unsubscribe = () => void
-
 /** A loaded subagent spec plus where it came from. */
 export interface LoadedSpec {
   entry: SubagentSpec
@@ -86,10 +83,8 @@ export interface RootMount {
   fibers: Array<FeatureMount>
   /** Commands, MCP and hooks, tagged so `reload <part>` can replace one section. */
   features: Array<TaggedFeature>
-  listeners: Unsubscribe[]
   hub: McpHub | undefined
   featuresMounted: boolean
-  prepared: boolean
   stats: Stats
   released?: boolean
   rootMount?: undefined

@@ -9,9 +9,8 @@
 //   and select it with agentPreset"). Selecting a preset is optional, and NOT
 //   selecting one is what this plugin relies on: `applyChildComposition` then
 //   calls `agentPresets.composeFrom(childCtx, parent.ctx)`, so the child joins
-//   the parent's retained revision and inherits its whole composition — every
-//   tool, MCP client and prompt section the parent has (measured: 30 of 31; the
-//   one difference is the parent's own per-agent delegation tool).
+//   the parent's retained revision and inherits the shared preset tools and
+//   prompt sections, including the preset's delegation tools.
 // The child's role is then applied to the child's OWN scope, which is the same
 // mechanism dsh-subagent uses when restoring a historical child: a
 // `deployment:persona-prefix` prompt section on the child context shadows the
@@ -55,27 +54,16 @@ export function admits(filter: ToolFilter | null | undefined, name: string): boo
 }
 
 /**
- * Tools DSH registers on every agent's own scope rather than inheriting:
- * the web presets' `subagent` delegation tool (installed per agent on
- * `agent/created` while the preset enables model selection) and its
- * `list_subagent_models`. The preset option carrying that switch was renamed
- * `modelSelectionSettings` → `modelSelection` in DSH 0.2.2; the tool names are
- * unchanged either way.
- */
-export const PER_AGENT_TOOLS: ReadonlySet<string> = new Set(['subagent', 'list_subagent_models'])
-
-/**
- * The part of a filter `tools.restrict` may see. Project subagent names and the
- * per-agent delegation tools are stripped: the first are registered by this
- * plugin per child, the second DSH registers on each agent itself, and
- * `restrict` rejects names it cannot find in the inherited layer.
+ * The part of a filter `tools.restrict` may see. Project tools and MCP mirrors
+ * are registered per child and filtered by the plugin itself. The preset's
+ * inherited tools (including its delegation tools) are handled by `restrict`.
  */
 export function officialFilter(
   filter: ToolFilter | null | undefined,
   isProjectName: (name: string) => boolean,
 ): ToolFilter | undefined {
   if (filter === undefined || filter === null) return undefined
-  const keep = (n: string): boolean => !isProjectName(n) && !PER_AGENT_TOOLS.has(n)
+  const keep = (n: string): boolean => !isProjectName(n)
   const allow = filter.allow?.filter(keep)
   const deny = filter.deny?.filter(keep)
   if (allow !== undefined) return deny !== undefined && deny.length > 0 ? { allow, deny } : { allow }

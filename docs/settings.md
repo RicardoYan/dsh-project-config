@@ -133,7 +133,7 @@ subagents:
 - 两个都写时都生效：先按 `allow` 取白名单，再按 `deny` 去黑名单
 - 工具名必须是当前 DSH 里存在的（见 §1 第 5 条）。写错时子代理**照常派得出去**，但这条限制会被跳过并在诊断日志里记一条 `toolFilter not applied: ...`，后面会列出可用的工具名
 - MCP 工具写全名：`mcp__<serverName>__<工具名>`
-- 项目子代理自己的工具名（`toolName`）和 DSH 每个会话自带的 `subagent` / `list_subagent_models` 不用写进 `toolFilter`：前者由本插件按「再派」规则单独管，后者 `tools.restrict` 管不到
+- 项目子代理自己的工具名（`toolName`）由本插件按「再派」规则管理；预设继承的 `subagent` / `list_subagent_models` 和其他内置工具一样可以用 `toolFilter` 限制
 
 ### 子代理再派项目子代理
 
@@ -184,7 +184,7 @@ export default async ({ rawInput, workspaceRoot, agent, attachments, signal }) =
 
 ## 5. `mcp`：MCP 服务器
 
-每个主会话连一次，**子代理共用主会话的连接**，按各自的 `toolFilter` 过滤。第一次调用模型前会等所有服务器第一次连接出结果。连接由本插件自己管理（用 DSH 自带的 MCP SDK），行为和 DSH 内置的 MCP 客户端一致：工具名 `mcp__<serverName>__<工具>`、服务器说明加进系统提示、资源可用 DSH 的 MCP 资源工具读取、工具列表变化自动刷新。
+每个主会话连一次，**子代理共用主会话的连接**，按各自的 `toolFilter` 过滤。新建或恢复会话时，首次模型请求前最多等待 10 秒，让服务器首次连接并注册工具；超时后不阻塞会话，后续步骤能看到注册完成的工具。连接由本插件自己管理（用 DSH 自带的 MCP SDK），行为和 DSH 内置的 MCP 客户端一致：工具名 `mcp__<serverName>__<工具>`、服务器说明加进系统提示、资源可用 DSH 的 MCP 资源工具读取、工具列表变化自动刷新。
 
 ```yaml
 mcp:

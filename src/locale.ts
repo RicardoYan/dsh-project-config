@@ -5,7 +5,7 @@
 // `get()`). It is absent while the user lets the browser decide; the Host cannot
 // see the browser, so the operating-system locale stands in.
 //
-// DSH 0.2.2 ships eight UI languages (de/en/es/fr/ja/pt/ru/zh). Strings are
+// DSH ships eight UI languages (de/en/es/fr/ja/pt/ru/zh). Strings are
 // `L(zh, en)` values that pick their language when converted to a string, so
 // text stored earlier still follows a later language change. A string may carry
 // a third argument with the remaining languages; without one, or when that
@@ -17,7 +17,7 @@ const LOCALE_ROW = '@deepseek-ai/dsh-client-locale'
 /** Either language's rendered text, or a thunk so nested text stays lazy. */
 export type TextValue = string | (() => string)
 
-/** Every UI language DSH 0.2.2 offers. */
+/** The built-in UI languages. */
 export const LOCALES = ['de', 'en', 'es', 'fr', 'ja', 'pt', 'ru', 'zh'] as const
 
 export type LocaleTag = (typeof LOCALES)[number]
@@ -28,7 +28,7 @@ export type ExtraLocales = Partial<Record<'de' | 'es' | 'fr' | 'ja' | 'pt' | 'ru
 /** The row shape read from the loader tree; only these fields are consulted. */
 interface LoaderEntry {
   options?: { name?: string; config?: { preference?: unknown } }
-  fiber?: { config?: { preference?: unknown } } | null
+  fiber?: { effectiveConfig?: { preference?: unknown } } | null
 }
 
 export interface LoaderLike {
@@ -78,14 +78,13 @@ export function preferenceFromLoader(loader: LoaderLike | undefined): string | u
   if (entries === undefined) return undefined
   for (const entry of entries) {
     if (entry?.options?.name !== LOCALE_ROW) continue
-    const live = entry.fiber?.config?.preference
+    const effective = entry.fiber?.effectiveConfig
+    const live = (effective ?? entry.options.config)?.preference
     const value =
       live !== null && typeof live === 'object' && typeof (live as { get?: unknown }).get === 'function'
         ? (live as { get: () => unknown }).get()
         : live
-    if (typeof value === 'string' && value !== '') return value
-    const raw = entry.options?.config?.preference
-    if (typeof raw === 'string' && raw !== '') return raw
+    return typeof value === 'string' && value !== '' ? value : undefined
   }
   return undefined
 }

@@ -891,8 +891,8 @@ check('officialFilter: strips project names', officialFilter({ allow: ['read', '
 check('officialFilter: allow emptied stays empty', officialFilter({ allow: ['doc'] }, isProj), { allow: [] });
 check('officialFilter: deny only project -> undefined', officialFilter({ deny: ['doc'] }, isProj), undefined);
 check('officialFilter: deny kept', officialFilter({ deny: ['pwsh', 'doc'] }, isProj), { deny: ['pwsh'] });
-check('officialFilter: per-agent subagent tools dropped from allow', officialFilter({ allow: ['read', 'subagent', 'list_subagent_models'] }, isProj), { allow: ['read'] });
-check('officialFilter: per-agent subagent tool dropped from deny', officialFilter({ deny: ['subagent'] }, isProj), undefined);
+check('officialFilter: inherited delegation tools kept in allow', officialFilter({ allow: ['read', 'subagent', 'list_subagent_models'] }, isProj), { allow: ['read', 'subagent', 'list_subagent_models'] });
+check('officialFilter: inherited delegation tool kept in deny', officialFilter({ deny: ['subagent'] }, isProj), { deny: ['subagent'] });
 check('officialFilter: inherited subagent_fork kept', officialFilter({ allow: ['subagent_fork'] }, isProj), { allow: ['subagent_fork'] });
 {
   const seen = [];
@@ -984,9 +984,9 @@ truthy('roster: lists names', rosterText([{ entry: { toolName: 'doc' }, descript
           },
           tools: {
             restrict: (filter) => {
-              // Mirrors the real service: unknown names are rejected outright.
-              for (const name of [...(filter.allow ?? []), ...(filter.deny ?? [])]) {
-                if (name === 'no_such_tool') throw new Error(`tools.restrict() names unknown global tool "${name}"`);
+              // Unknown allow names are rejected; deny names may not be registered yet.
+              for (const name of filter.allow ?? []) {
+                if (name === 'no_such_tool') throw new Error(`tools.restrict() names unknown inherited tool "${name}"`);
               }
               restricts.push(filter);
               return () => {};
@@ -1038,19 +1038,19 @@ truthy('roster: lists names', rosterText([{ entry: { toolName: 'doc' }, descript
     check('role: project names stripped from the filter', c.restricts, [{ allow: ['read', 'mcp__gh__issue'] }]);
   }
 
-  // The per-agent delegation tools are stripped too (DSH registers them itself).
+  // Inherited delegation tools are part of the same restriction as other tools.
   {
     const c = fakeChild();
     applyChildRole(c.ctx, { persona: 'p', filter: { deny: ['subagent', 'list_subagent_models', 'pwsh'] } }, {
       log, label: 't', isProjectName: () => false,
     });
-    check('role: per-agent tools stripped from the filter', c.restricts, [{ deny: ['pwsh'] }]);
+    check('role: inherited delegation tools are restricted', c.restricts, [{ deny: ['subagent', 'list_subagent_models', 'pwsh'] }]);
   }
 
   // A filter that strips to nothing must not call restrict({}), which throws.
   {
     const c = fakeChild();
-    applyChildRole(c.ctx, { persona: 'p', filter: { deny: ['subagent'] } }, { log, label: 't', isProjectName: () => false });
+    applyChildRole(c.ctx, { persona: 'p', filter: { deny: ['project-child'] } }, { log, label: 't', isProjectName: (n) => n === 'project-child' });
     check('role: filter stripping to empty is skipped', c.restricts.length, 0);
   }
 
@@ -1064,7 +1064,7 @@ truthy('roster: lists names', rosterText([{ entry: { toolName: 'doc' }, descript
     });
     check('role: persona survives a bad tool name', c.sections.length, 1);
     check('role: bad tool name is logged', warned.length, 1);
-    truthy('role: warning names the tool', warned[0].includes('unknown global tool'));
+    truthy('role: warning names the tool', warned[0].includes('unknown inherited tool'));
   }
 
   // Undefined spec (a child that is not a project subagent) is a no-op.
@@ -1335,9 +1335,17 @@ check('result: object', normalizeResult({ a: 1 }).text, '{\n  "a": 1\n}');
 // ---------------------------------------------------------------- language source wiring
 {
   const { preferenceFromLoader } = await import('../lib/locale.js');
-  const loader = { entries: () => [{ options: { name: '@deepseek-ai/dsh-client-locale', config: {} }, fiber: { config: { preference: { get: () => 'en' } } } }][Symbol.iterator]() };
+  let preference = 'en';
+  const fiber = { effectiveConfig: { preference: { get: () => preference } }, config: { preference: 'zh' } };
+  const loader = { entries: () => [{ options: { name: '@deepseek-ai/dsh-client-locale', config: { preference: 'zh' } }, fiber }] };
   setLocaleSource(() => preferenceFromLoader(loader));
-  check('locale: read from loader', lang(), 'en');
+  check('locale: effective preference wins over the input config', lang(), 'en');
+  preference = 'zh';
+  check('locale: retained volatile preference follows a change to Chinese', lang(), 'zh');
+  preference = undefined;
+  check('locale: clearing the live preference does not restore the raw setting', preferenceFromLoader(loader), undefined);
+  fiber.effectiveConfig = undefined;
+  check('locale: raw preference is the fallback before activation', preferenceFromLoader(loader), 'zh');
   setLocaleSource(() => uiLang);
 }
 
@@ -1353,7 +1361,7 @@ check('result: object', normalizeResult({ a: 1 }).text, '{\n  "a": 1\n}');
     "let buf = ''; const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n');",
     "process.stdin.on('data', (c) => { buf += c; let i; while ((i = buf.indexOf('\\n')) >= 0) { const l = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (!l) continue; const m = JSON.parse(l); if (m.id === undefined) continue;",
     "  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: m.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 't', version: '1' } } });",
-    "  else if (m.method === 'tools/list') send({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'echo', inputSchema: { type: 'object' } }] } });",
+    "  else if (m.method === 'tools/list') setTimeout(() => send({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'echo', inputSchema: { type: 'object' } }] } }), 150);",
     "  else send({ jsonrpc: '2.0', id: m.id, result: {} }); } });",
     "process.stdin.on('end', () => process.exit(0));",
   ].join('\n'));
@@ -1385,11 +1393,11 @@ check('result: object', normalizeResult({ a: 1 }).text, '{\n  "a": 1\n}');
 
   const a = makeAgent('agent-a');                       // live before the plugin loads
   let fiber = root.plugin(plugin, {});
-  await fiber;
-  truthy('life: existing session mounted and connected', await waitFor(() => a.tools.has('mcp__life__echo')));
+  await fiber.await();
+  truthy('life: existing session MCP is ready when the plugin loads', a.tools.has('mcp__life__echo'));
   const b = makeAgent('agent-b');
   await root.serial('agent/created', { agent: b, source: 'startup' });
-  truthy('life: new session connected', await waitFor(() => b.tools.has('mcp__life__echo')));
+  truthy('life: a delayed tools/list is ready before creation releases the first step', b.tools.has('mcp__life__echo'));
   check('life: one child per session', (await waitFor(() => alive().length === 2)) && alive().length, 2);
 
   // deleting a session: it leaves the store, its agent stays live, no agent/disposed
@@ -1407,8 +1415,8 @@ check('result: object', normalizeResult({ a: 1 }).text, '{\n  "a": 1\n}');
 
   // reload with the same live agents: no name clash; the deleted session is skipped
   fiber = root.plugin(plugin, {});
-  await fiber;
-  truthy('life: reload -> connected again', await waitFor(() => a.tools.has('mcp__life__echo')));
+  await fiber.await();
+  truthy('life: reload -> existing session MCP is ready at plugin activation', a.tools.has('mcp__life__echo'));
   await new Promise((r) => setTimeout(r, 300));
   check('life: reload -> deleted session not mounted', [b.tools.size, alive().length], [0, 1]);
   check('life: reload -> no name clash', pluginLog().includes('already registered'), false);

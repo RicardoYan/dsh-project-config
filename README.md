@@ -6,8 +6,10 @@ DSH 自带的只读取项目里的 `AGENTS.md` 和 `.dsh/skills/`；子代理、
 
 ## 安装
 
+适用于 DSH `>=0.3.0-rc.1 <0.4.0-0`；在 `0.3.0-rc.1` 上验证。
+
 ```sh
-dsh plugin --profile desktop add github:RicardoYan/dsh-project-config#v0.5.3
+dsh plugin --profile desktop add github:RicardoYan/dsh-project-config#v0.5.4
 ```
 
 Web 端把 `desktop` 换成你的 profile 名（一般是 `web`）。装完重启 DSH。
@@ -47,7 +49,7 @@ hooks:
 - 子代理、MCP、hooks 对子代理同样生效；子代理共用主会话的 MCP 连接，按自己的 `toolFilter` 过滤（MCP 工具写全名）
 - 子代理再派项目子代理：把对方的名字写进自己的 `allow`，并且对方的 `maxDepth` 要够（`maxDepth` 是它最多能出现在第几层，主会话直接派的是第 1 层）
 - **按子代理指定模型/思考档**用 `agentOptions`：`provider` / `model` / `reasoningEffort` / `maxTokens`，四个都可选。写哪个就指定哪个，没写的继承主会话——只写 `reasoningEffort` 就只改思考档，模型跟着主会话；要指定模型则 `provider` 和 `model` 必须一起写。详见 [docs/settings.md §3](docs/settings.md#agentoptions)
-- DSH 自带的通用 `subagent` 工具每个子代理都有，`toolFilter` 管不到它，写不写都一样；嵌套层数由 DSH 的子代理层数上限控制
+- 预设继承的 `subagent` 和 `list_subagent_models` 也受 `toolFilter` 限制；嵌套层数仍由 DSH 的子代理层数上限控制
 - `/project-config` 查看本会话加载了什么、哪些被跳过及原因，以及每个 MCP 服务器的连接状态
 - `/project-config reload` 在当前会话里重挂已加载的内容，**不用新开会话**：
 
@@ -78,7 +80,7 @@ hooks:
 
 ## 注意
 
-- 依赖 DSH 内部接口（agent 事件、`dsh-tool-subagent`、`dsh-mcp-client` 的工具定义、DSH 自带的 MCP SDK `@modelcontextprotocol/client`、`dsh-hook-protocol`、`dsh-skill-filesystem`、`dsh-agent-instructions`），适用于 `@deepseek-ai/dsh` `>=0.2.2-rc.5 <0.3.0-0`
+- 插件依赖 DSH 内部接口（agent 事件、`dsh-tool-subagent`、`dsh-mcp-client` 的工具定义、DSH 自带的 MCP SDK `@modelcontextprotocol/client`、`dsh-hook-protocol`、`dsh-skill-filesystem`、`dsh-agent-instructions`）；跨版本线前先核对兼容范围。
 - 装上或卸下本插件后，已有会话继续时会多收到一份完整的 AGENTS.md（只一次）
 - 改了 `settings.yml` 或 `settings.local.yml`：新开的会话生效；当前会话发 `/project-config reload` 也行（见上方风险）
 - hooks 的 `command` 由 DSH 的 shell 执行：Windows 上是 PowerShell，带引号的程序路径前要加 `&`，如 `& "C:/Program Files/nodejs/node.exe" check.mjs`
