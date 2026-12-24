@@ -46,6 +46,8 @@ const MCP_COMMON = [
   'serverName',
   'transport',
   'toolCallTimeoutMs',
+  'toolLoading',
+  'catalogDescriptionMaxLength',
   'failOnStartupError',
   'maxInstructionBytes',
   'reconnect',
@@ -108,6 +110,8 @@ export interface McpSpec {
   url?: string
   headers?: Record<string, string>
   toolCallTimeoutMs?: number
+  toolLoading?: 'eager' | 'on-demand'
+  catalogDescriptionMaxLength?: number
   failOnStartupError?: boolean
   maxInstructionBytes?: number
   reconnect?: YamlObject
@@ -416,6 +420,16 @@ function parseMcp(raw: unknown, p: ParserState): McpSpec[] {
     if (e['toolCallTimeoutMs'] !== undefined && !isPosInt(e['toolCallTimeoutMs'])) {
       return void warnings.push(
         skip(w, 'toolCallTimeoutMs 必须是正整数', 'toolCallTimeoutMs must be a positive integer'),
+      )
+    }
+    const loading = e['toolLoading']
+    if (loading !== undefined && loading !== 'eager' && loading !== 'on-demand') {
+      return void warnings.push(skip(w, 'toolLoading 只能是 eager 或 on-demand', 'toolLoading must be eager or on-demand'))
+    }
+    const summaryLength = e['catalogDescriptionMaxLength']
+    if (summaryLength !== undefined && !(isPosInt(summaryLength) && summaryLength >= 4)) {
+      return void warnings.push(
+        skip(w, 'catalogDescriptionMaxLength 必须是不小于 4 的整数', 'catalogDescriptionMaxLength must be an integer of at least 4'),
       )
     }
     if (e['maxInstructionBytes'] !== undefined && !isPosInt(e['maxInstructionBytes'])) {

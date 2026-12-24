@@ -404,6 +404,22 @@ export const X = {
     pt: `${n} ferramentas`,
     ru: `${n} инструментов`,
   }),
+  onDemandTools: (n: number): ExtraLocales => ({
+    de: `Bei Bedarf; gefundene Werkzeuge: ${n}`,
+    es: `Bajo demanda; herramientas detectadas: ${n}`,
+    fr: `À la demande ; outils détectés : ${n}`,
+    ja: `オンデマンド；検出したツール：${n}`,
+    pt: `Sob demanda; ferramentas encontradas: ${n}`,
+    ru: `По запросу; найдено инструментов: ${n}`,
+  }),
+  mcpCloseUnconfirmed: {
+    de: 'Die vorherige Verbindung wurde möglicherweise nicht vollständig beendet. Keine Ersatzverbindung gestartet. Starten Sie den Host neu.',
+    es: 'No se confirmó el cierre de la conexión anterior. No se inició otra conexión. Reinicia el host.',
+    fr: 'La fermeture de la connexion précédente n’est pas confirmée. Aucune nouvelle connexion n’a été lancée. Redémarrez l’hôte.',
+    ja: '以前の接続の終了を確認できないため、新しい接続を開始していません。ホストを再起動してください。',
+    pt: 'O encerramento da conexão anterior não foi confirmado. Nenhuma nova conexão foi iniciada. Reinicie o host.',
+    ru: 'Завершение предыдущего подключения не подтверждено. Новое подключение не запущено. Перезапустите хост.',
+  },
   mcpRetry: (cause: string | undefined, a: { n: number; max: number }): ExtraLocales => ({
     de: cause ? `${cause} (Versuch ${a.n}/${a.max})` : `Versuch ${a.n}/${a.max}`,
     es: cause ? `${cause} (intento ${a.n}/${a.max})` : `intento ${a.n}/${a.max}`,

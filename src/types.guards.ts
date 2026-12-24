@@ -18,7 +18,7 @@ import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-tool-subagent'
 import type {} from '@deepseek-ai/dsh-tools'
-import type { McpConnection } from './features/mcp-connection.js'
+import type {} from '@deepseek-ai/dsh-mcp-client'
 import type { Settings } from './settings.js'
 import type { RootMount } from './mounts.guards.js'
 
@@ -29,6 +29,7 @@ type ServiceVerdict<T> = 0 extends 1 & T ? 'ANY' : 'TYPED'
 export const agentsSeat: ServiceVerdict<Context['agents']> = 'TYPED'
 export const commandsSeat: ServiceVerdict<Context['commands']> = 'TYPED'
 export const toolsSeat: ServiceVerdict<Context['tools']> = 'TYPED'
+export const mcpHostSeat: ServiceVerdict<Context['mcpClientHost']> = 'TYPED'
 export const sessionsSeat: ServiceVerdict<Context['sessions']> = 'TYPED'
 // ctx.loader is reached through ctx.inject(['loader'], …) and a narrowed cast\n// (the Loader class ships without a declaration here), so it has no direct seat.
 
@@ -40,7 +41,3 @@ export const hooksField: keyof Settings = 'hooks'
 // A mount's identity fields, read by the status report and the release paths.
 export const mountLabel: keyof RootMount = 'label'
 export const mountFeatures: keyof RootMount = 'features'
-
-// The connection's public surface, driven by the hub and the status report.
-export const connectionState: keyof McpConnection = 'state'
-export const connectionInstructions: keyof McpConnection = 'instructions'

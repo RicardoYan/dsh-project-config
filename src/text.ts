@@ -125,6 +125,8 @@ export const TEXT = {
     X.mcpUnresponsive,
   ),
   tools: (n: number) => L(`${n} 个工具`, `${n} ${n === 1 ? 'tool' : 'tools'}`, X.tools(n)),
+  onDemandTools: (n: number) => L(`按需加载；发现 ${n} 个工具`, `on-demand; ${n} ${n === 1 ? 'tool' : 'tools'} discovered`, X.onDemandTools(n)),
+  mcpCloseUnconfirmed: L('旧连接未确认清理完毕，未启动替代连接；请重启宿主', 'Previous connection cleanup is unconfirmed; no replacement was started. Restart the Host.', X.mcpCloseUnconfirmed),
   // cause comes from the MCP client (English, already redacted)
   mcpRetry: (cause: string | undefined, a: { n: number; max: number }) => L(
     cause ? `${cause}（第 ${a.n}/${a.max} 次重试）` : `第 ${a.n}/${a.max} 次重试`,

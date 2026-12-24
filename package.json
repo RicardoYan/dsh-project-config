@@ -1,6 +1,6 @@
 {
   "name": "dsh-project-config",
-  "version": "0.5.8",
+  "version": "0.6.0",
   "private": true,
   "description": "Per-workspace subagents, commands, MCP servers and hooks for DSH from .dsh/settings.yml (+ personal settings.local.yml) · 从 .dsh/settings.yml（及个人的 settings.local.yml）为 DSH 工作区加载子代理、命令、MCP 和 hooks",
   "type": "module",
@@ -75,6 +75,7 @@
     "@deepseek-ai/dsh-skill-filesystem": ">=0.3.0-rc.5 <0.4.0-0",
     "@deepseek-ai/dsh-subprocess": ">=0.3.0-rc.5 <0.4.0-0",
     "@deepseek-ai/dsh-tool-subagent": ">=0.3.0-rc.5 <0.4.0-0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.5 <0.4.0-0",
     "@modelcontextprotocol/client": ">=2.0.0 <3.0.0"
   },
   "icon": "icon.svg"

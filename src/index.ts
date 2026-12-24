@@ -14,7 +14,7 @@
  *   the plugin releases every mount itself when it is unloaded
  * - session header fields `cwd`, `origin: 'subagent'`, `parentSession`, `delegationDepth`
  * - `ctx.agents.get/list`, `agent.ctx` scoped context
- * - `ctx.commands.register` for `/project-config [reconnect [<server>]]`
+ * - `ctx.commands.register` for `/project-config [reload mcp [<server>]]`
  * - see features/* and isolation.ts for the rest
  */
 import fs from 'node:fs'
@@ -287,7 +287,7 @@ export async function apply(ctx: Context): Promise<void> {
     addFeature(
       m,
       'mcp',
-      hub.start(agentCtx, m.settings.mcp, (entry: McpSpec) => resolveServerConfig(entry, m.root, checkTarget)),
+      hub.start(agentCtx, m.settings.mcp, (entry: McpSpec) => resolveServerConfig(entry, m.root, checkTarget), m.agent as AgentLike),
     )
   }
 
@@ -431,7 +431,8 @@ export async function apply(ctx: Context): Promise<void> {
     const m = child.rootMount
     const mounted = (k: FeatureKind): boolean => child.features.some((f) => f.kind === k)
     if ((kind === undefined || kind === 'mcp') && m.hub !== undefined && !mounted('mcp')) {
-      child.features.push({ kind: 'mcp', fiber: m.hub.mirror((child.agent as AgentLike).ctx, child.filter) })
+      const agent = child.agent as AgentLike
+      child.features.push({ kind: 'mcp', fiber: m.hub.mirror(agent.ctx, child.filter, agent) })
     }
     if ((kind === undefined || kind === 'hooks') && !mounted('hooks')) {
       child.features.push({ kind: 'hooks', fiber: mountHooks((child.agent as AgentLike).ctx, hookOpts(m)) })
@@ -808,7 +809,7 @@ export async function apply(ctx: Context): Promise<void> {
     }
   }
 
-  // /project-config                    status (connected MCP servers are pinged first)
+  // /project-config                    status (read the live connection state without probing)
   // /project-config reload             re-mount everything
   // /project-config reload <part>     re-mount one section
   // /project-config reload mcp <name>  rebuild one server's connection
@@ -824,7 +825,6 @@ export async function apply(ctx: Context): Promise<void> {
       .split(/\s+/)
       .filter(Boolean)
     if (args.length === 0) {
-      if (root?.hub !== undefined) await withTimeout(root.hub.checkAll(), 6000)
       return { kind: 'success', text: statusText(mount as never, { logFile: log.file }) }
     }
     // A word that is not `reload` names what was refused, so `reconnect` (the

@@ -11,7 +11,7 @@
 2. **凭据写在 `settings.local.yml`，并把它加进 `.gitignore`**。`settings.yml` 会提交到 git，不要写 token
 3. **改完配置**：新开会话生效；当前会话想立刻生效用 `/project-config reload`（不带参数全量，或只重挂某一类），它会重读配置文件。改了 mcp 的 url/token 之类，用 `reload mcp` 就够。当前会话发 `/project-config` 还能看读到了什么、哪些被跳过、为什么
 4. **写错的字段不会报错**，只在 `/project-config` 里给一条 `⚠`。改完配置先看一眼
-5. **工具名用 DSH 的名字**：`read`、`write`、`edit`、`grep`、`glob`、`pwsh`（Windows）/ `bash`（macOS、Linux），不是 `Read`、`Bash`。DSH 里不存在这个名字时，`toolFilter` 那条限制会被跳过（`/project-config` 不报，见诊断日志），hooks 的 `matcher` 同理
+5. **工具名用 DSH 的名字**：`read`、`write`、`edit`、`grep`、`glob`、`pwsh`（Windows）/ `bash`（macOS、Linux），不是 `Read`、`Bash`。`toolFilter` 区分预设继承的工具和项目 MCP 工具（见 §3）；hooks 的 `matcher` 也要匹配实际工具名
 6. **命令、MCP、hooks 只要配置了就会运行**，不额外询问；只在该工作区的会话里生效
 7. **`skills` 字段已不支持**：skill 放 `.dsh/skills/<名字>/SKILL.md`，DSH 自己读
 8. **hooks 的事件名是 DSH 的**（`tools/pre-execute`），不是 `PreToolUse`；Windows 上 hook 命令由 PowerShell 执行
@@ -42,7 +42,7 @@ hooks: {}       # hooks
 
 每个条目注册一个与 `toolName` 同名的工具，模型调用它就派出一个带指定 persona 的子代理。
 
-子代理**继承主会话的全部工具**（含 MCP 服务器、项目命令带来的工具），persona 由本插件挂在子代理自己的会话作用域上，会盖住主会话预设的 persona。`toolFilter` 用来在这个继承来的工具池里做白/黑名单裁剪，语义与 Claude Code 的 `tools` / `disallowedTools` 一致。
+子代理默认可以使用主会话可用的工具；按需 MCP 工具由每个代理独立加载（见 §5）。persona 挂在子代理自己的会话作用域上，会盖住主会话预设的 persona。`toolFilter` 用来裁剪可用工具，语义与 Claude Code 的 `tools` / `disallowedTools` 一致。
 
 ```yaml
 subagents:
@@ -127,12 +127,12 @@ subagents:
 
 ### `toolFilter`
 
-- 不写：子代理拥有和主会话一样的工具
+- 不写：子代理可用的项目 MCP 工具范围与主会话相同，但已加载清单不共享
 - `allow` 是白名单：**没列出的都没有**。写了 `allow` 却漏掉 `read`，子代理就读不了文件
 - `deny` 是黑名单：列出的去掉，其余照常继承。只读角色用 `deny: [write, edit]`，比 `allow` 少漏
 - 两个都写时都生效：先按 `allow` 取白名单，再按 `deny` 去黑名单
-- 工具名必须是当前 DSH 里存在的（见 §1 第 5 条）。写错时子代理**照常派得出去**，但这条限制会被跳过并在诊断日志里记一条 `toolFilter not applied: ...`，后面会列出可用的工具名
-- MCP 工具写全名：`mcp__<serverName>__<工具名>`
+- 对预设继承的工具，`allow` 里写了 DSH 不认识的名字时，子代理照常派出，但这条继承工具限制会被跳过；诊断日志有 `toolFilter not applied: ...`（见 §1 第 5 条）
+- 项目 MCP 业务工具按**完整公开名**过滤，例如 `mcp__github__search_code`。按需模式只给子代理列出它获准使用的工具，不用再把加载器写进 `allow`；`deny` 显式列出 `mcp__github__load_tools` 则禁用这个服务器的加载入口
 - 项目子代理自己的工具名（`toolName`）由本插件按「再派」规则管理；预设继承的 `subagent` / `list_subagent_models` 和其他内置工具一样可以用 `toolFilter` 限制
 
 ### 子代理再派项目子代理
@@ -184,7 +184,11 @@ export default async ({ rawInput, workspaceRoot, agent, attachments, signal }) =
 
 ## 5. `mcp`：MCP 服务器
 
-每个主会话连一次，**子代理共用主会话的连接**，按各自的 `toolFilter` 过滤。新建或恢复会话时，首次模型请求前最多等待 10 秒，让服务器首次连接并注册工具；超时后不阻塞会话，后续步骤能看到注册完成的工具。连接由本插件自己管理（用 DSH 自带的 MCP SDK），行为和 DSH 内置的 MCP 客户端一致：工具名 `mcp__<serverName>__<工具>`、服务器说明加进系统提示、资源可用 DSH 的 MCP 资源工具读取、工具列表变化自动刷新。
+**版本提示：**`toolLoading`、`catalogDescriptionMaxLength` 和官方 HTTP 客户端从 v0.6.0 起可用。v0.5.8 会忽略这两个字段，仍全量提供工具。
+
+每个主会话为配置的每台服务器建立一条连接；**同一主会话下的子代理共用连接，不共用已加载清单**。项目服务器不注册进全局 MCP 管理器，不同主会话可以使用同名服务器。服务器说明仍进入系统提示，资源仍通过 DSH 的 MCP 资源工具读取。
+
+`streamable-http` 由 DSH 官方 `McpClientHost` 管理连接。`stdio` 仍使用 DSH 自带的 MCP SDK，由插件接管子进程的标准错误输出：直接用当前官方客户端启动时，子进程的错误输出会未经插件脱敏就写到宿主。两种传输的工具命名、过滤和按需加载方式相同。
 
 ```yaml
 mcp:
@@ -198,18 +202,31 @@ mcp:
     transport: streamable-http
     url: http://localhost:3000/mcp        # streamable-http 必填
     headers: { Authorization: 'Bearer ${DOCS_TOKEN}' }
+    toolLoading: on-demand                # 工具多时用：不预先发送完整参数定义
+    catalogDescriptionMaxLength: 80       # 可选，每条目录摘要的长度上限
 ```
 
 | 字段 | 说明 |
 |---|---|
 | `serverName` | 只含 `A-Z a-z 0-9 _ -`，最长 32 |
-| `transport` | `stdio` 或 `streamable-http`（不支持 SSE） |
+| `transport` | `stdio` 或 `streamable-http`（不支持单独的旧版 `sse` 传输） |
 | `command` / `args` / `env` / `cwd` | 仅 stdio。直接启动程序，不经过 shell；`args` 里的相对路径相对 `cwd` |
 | `url` / `headers` | 仅 streamable-http |
-| `toolCallTimeoutMs` | 每次调用超时，默认 60000 |
-| `failOnStartupError` | 默认 `false`；`true` 时第一次连不上就不再重试（状态「连接失败」），可以用 `/project-config reload mcp <名字>` 手动重连 |
-| `maxInstructionBytes` | 服务器说明文字上限，默认 32768 |
+| `toolLoading` | `eager`（默认）：提供全部获准工具的定义；`on-demand`：先提供目录和加载器。两种传输都支持 |
+| `catalogDescriptionMaxLength` | 整数，至少 `4`，默认 `160`。按需目录中**每个工具的摘要**长度上限，不是整个目录或完整工具定义的上限 |
+| `toolCallTimeoutMs` | 每次调用超时，单位毫秒，默认 60000 |
+| `failOnStartupError` | 默认 `false`；`true` 时首次连接或工具发现失败即停止该实例，修正后用 `/project-config reload mcp <名字>` 重建 |
+| `maxInstructionBytes` | 服务器说明文字的 UTF-8 字节上限（含服务器标题），默认 32768；超过上限会让连接失败，不会截断说明 |
 | `reconnect` | 自动重连：`enabled`（默认 true）、`initialDelayMs`（默认 500）、`maxDelayMs`（默认 30000）、`maxAttempts`（默认 10）。间隔从 `initialDelayMs` 起每次翻倍，最长 `maxDelayMs`；连续失败 `maxAttempts` 次后放弃，工具移除。连上后稳定超过 `maxDelayMs`，次数重新计算 |
+
+**按需加载怎么用**
+
+- `on-demand` 延后的是工具的完整参数定义，**不是服务器启动**。会话创建时仍启动 stdio 进程或连接 HTTP 服务器，并获取工具列表。适合工具多、参数长、每次只用少数工具的服务器；工具少且每次都要用时可以保留 `eager`。
+- 模型先看到每个获准工具的名字和描述首行摘要。需要使用时，调用 `mcp__<serverName>__load_tools`，参数例如 `{"tools":["search_code","get_file"]}`。照目录里的名字填（特殊字符或超长名字可能已规范化），可一次加载多个。**下一模型步骤**才出现所选工具的完整参数并可调用，不需要用户再发一条消息。
+- 父代理加载一个工具，不会替子代理加载，也不会把它加到兄弟代理的工具表里。子代理的目录和可加载范围都由它自己的 `toolFilter` 决定；没有获准工具、或显式禁止加载器时，不显示该加载器及目录。
+- 服务器在同一连接中刷新工具列表时，已选的同名工具只要仍存在且获准，就继续可用。手动重建服务器实例时，该服务器已选的工具要重新加载。
+- 按需模式保留 `load_tools` 给加载器。如果服务器自己提供同名工具，会告警且不在按需目录里提供它。要调用服务器自己的 `load_tools`，改用 `eager`。
+- 比较首轮开销请开两个新会话，使用同一个预设、模型和相同输入。`reload` 能改变当前工具表，但不会删除已经写入会话历史的内容；旧会话不是冷启动对照。
 
 **凭据怎么传（重要）**
 
@@ -223,11 +240,16 @@ mcp:
      - serverName: docs
        transport: streamable-http
        url: https://docs.example.com/mcp
+       toolLoading: on-demand
+   ```
+
+   ```yaml
    # .dsh/settings.local.yml（不提交）
    mcp:
      - serverName: docs
        transport: streamable-http
        url: https://docs.example.com/mcp
+       toolLoading: on-demand             # local 整条覆盖；这里不写就会回到 eager
        headers: { Authorization: 'Bearer <你的 token>' }
    ```
 
@@ -238,72 +260,16 @@ mcp:
 另外：
 
 - DSH 启动子进程时会去掉名字含 `KEY`、`TOKEN`、`SECRET`、`PASSWORD` 的环境变量。所以即使你本机设了 `GITHUB_TOKEN`，stdio 的 MCP 服务器默认也拿不到，要在 `env` 里显式写出来
-- `url`、`headers`、`env` 的值不会出现在 `/project-config`、告警和诊断日志里：MCP 报错里出现这些值时会换成 `***`
+- 项目配置继续使用 `${VAR}` 和明文 HTTP 请求头，不提供全局管理器的 OAuth 或 `${credential:…}` 配置入口。写 `/project-config`、告警和插件诊断日志前，插件会对 MCP 错误中识别出的 `url`、`headers`、`env` 值脱敏；业务工具成功返回的内容不属于诊断日志。
 
-**状态和重连**
+**状态、重载与释放**
 
-`/project-config` 显示每个服务器当前的连接状态（查看时会先 ping 一下已连接的服务器，所以悄悄挂掉的也能发现）：
-
-| 状态 | 含义 |
-|---|---|
-| `✓ 已连接 — N 个工具` | 正常 |
-| `⚠ 无响应 — 连续 3 次检测没有回应，工具仍在（可以用 /project-config reload mcp 重连）` | 连接还在，但服务器连续 3 次没回应健康检查（每 30 秒一次，每次等 5 秒）；工具照旧列着，调用可能超时 |
-| `✗ 连接失败，重试中 — 原因（第 i/n 次重试）` | 还没连上过，正在自动重试 |
-| `⟳ 连接断开，重连中 — 原因（第 i/n 次重试）` | 连上过，后来断了；重连期间工具还在，调用会报错 |
-| `✗ 连接失败 — 原因` | 已放弃自动重试，工具已移除 |
-| `— 跳过 — 原因` | 没有启动（缺环境变量、`cwd` 不合法、`reconnect` 写错） |
-
-原因是 MCP 连接返回的真实错误（如 `HTTP 401`、`fetch failed`）；stdio 服务器还会附上它最后几行 stderr。
-
-**健康检查（v0.3.1 起）**
-
-插件每 30 秒给每个已连接的服务器发一次 `ping`，它干两件事：
-
-**1. 进程死掉能被发现（最常用的那个）**
-
-HTTP 服务器进程退出后，SDK **不会**通知客户端（只有客户端自己调 `close()` 才触发 `onclose`）。所以以前状态会一直显示「✓ 已连接」，直到你下次调工具才失败。
-
-现在 30 秒一次的检查会拿到 `ECONNREFUSED`，立刻判为断开并进入自动重连。**不需要你调工具，也不需要你敲 `/project-config`。**
-
-v0.3.0 及以前，只有你手动执行 `/project-config` 时才会 ping 一次，所以没人管的时候永远发现不了。
-
-**2. 服务器假死会标红，但不断开**
-
-服务器连续 3 次不回 `ping`（每次等 5 秒）就标成「⚠ 无响应」，**但连接不断开、工具不摘掉**。
-
-为什么不断开：**ping 超时不能证明服务器死了**。有两种情况表现完全一样——
-
-- 服务器真的卡死 / 死锁；
-- 服务器忙于一个长任务（比如跑 3 分钟的同步计算），期间不读 stdin。
-
-如果因为 ping 超时就断开重连，第二种情况会被误杀，**正在跑的工具调用会被中断**（模型收到 `Connection closed`，服务器那边却还在干活）。所以这里只标红、不动作，要不要重启由你决定。
-
-反过来，正常的异步服务器（Node 的 `async`、Python 线程 / 协程）跑长任务时 **ping 会秒回**，不会变成「无响应」。只有同步阻塞的实现才会。
-
-**能观察到的时间**：
-
-| 情况 | 多久能被发现 |
-|---|---|
-| stdio 服务器进程退出 | 立即（子进程 `close` 事件，v0.3.0 就有） |
-| HTTP 服务器进程退出（端口关闭） | 最多约 30 秒 + 5 秒（下一次健康检查拿到 `ECONNREFUSED`） |
-| HTTP 服务器假死（端口还开着但不回包） | 约 90–125 秒（连续 3 次超时） |
-
-**手动重连**（不用重启 DSH，也不用新开会话）：
-
-- `/project-config reload mcp`：重读 `mcp` 配置，**所有**项目服务器删掉旧连接、按新配置重连；同时刷新子会话里的 MCP 工具
-- `/project-config reload mcp <名字>`：只重建这一个服务器的连接，其余服务器不受影响（也从新配置读，所以换 token、改 url 对它同样生效）
-- 重试次数清零；命令等这次连接有结果后返回状态
-- 第一次调用模型前只等第一次连接；之后才连上的服务器，工具在下一次调用模型时出现
-- **状态是「跳过」的服务器重连不了**（`reload mcp <名字>` 也救不回来，它根本没有连接对象）：要改配置后再 reload。`/project-config reload mcp`（不带名字）会重读配置并重新解析每个服务器，所以 `cwd`、`reconnect` 写错这类问题改完 reload 就能恢复；缺环境变量则要重启 DSH 让它进来
-- 重连会先关掉旧连接，**正在跑的工具调用会被中断**；重连「无响应」的服务器时要想到这一点
-- **`reload mcp` 带名字时清不掉删掉的服务器**：从配置里删掉一个服务器后，它的工具和状态行会消失，但它注册的 prompt 段落（服务器说明）要 `reload`（不带参数）才会彻底移除。删服务器后建议直接 `/project-config reload`
-
-**连接什么时候断开**
-
-- 每个打开过的主会话各有一份连接（stdio 就是各一个子进程）。DSH 打开过的会话会一直留在内存里直到 DSH 退出，关掉窗口或归档都不会释放，所以它的连接也一直在
-- 会话被删除（如用 dsh-session-purger）、本插件被卸载或重新加载时，连接立即断开，stdio 子进程随之退出
-- 工具名和已注册的工具重名时（比如别的插件或 DSH 配置里有同名服务器），直接判为「连接失败」，不再自动重试；去掉冲突后用 `/project-config reload mcp <名字>`
-
+- `/project-config` 只读最近的连接状态，查看时不额外发送 `ping`。正常连接的按需服务器会标出加载模式，默认 `eager` 保持原来的状态文字。数量是服务器发现的工具数，不是当前代理已加载的数量。
+- **HTTP** 显示官方客户端报告的状态，没有插件定时探测，也不显示旧的「无响应」预警。服务器静默卡住时，可能要等实际调用超时或传输层报告断开才能发现；「已连接」不保证服务器此刻能响应。
+- **stdio** 保留后台 `ping`：连续三次无回应会标记「无响应」，不因此断开连接或移除工具。忙于长任务和卡死都可能不回应，应先确认任务状态，再决定是否重载。
+- `/project-config reload mcp <名字>` 重读配置并重建指定服务器。其他已挂载的服务器不重连，它们的已加载清单也不重置。删掉服务器后用 `/project-config reload mcp`，让**全部项目 MCP** 按当前配置重新挂载。
+- 替换前先释放旧实例；如果无法确认旧连接关闭或清理失败，不在同一主会话启动替代连接。等进行中的长任务结束再重载：断开会中断调用，不代表服务端已撤销操作。
+- 主会话及其 MCP 挂载释放、插件卸载或 DSH 退出时，对应连接随之清理。关掉会话标签或归档不等于释放主会话；按需模式也不会减少不同主会话各自持有的连接。
 
 ## 6. `hooks`
 
@@ -437,10 +403,10 @@ mcp: 连接超时
 
 ### 限制与风险
 
-1. **无参数 reload 会让全部 MCP 服务器重连，正在进行中的 MCP 调用被中断**（调用方拿到 `Connection closed`）。长任务期间别执行
+1. **无参数 reload 会重建全部项目 MCP，正在进行中的调用会被中断**。长任务期间别执行；只改了一台服务器时，可带名字只重建那一台
 2. **hooks 计数归零**：`/project-config` 里「已运行 N 次 / 失败 N 次」统计的是当前挂着的 hooks，重挂后从头算
-3. **正在跑的子代理会被迁移**：它们的 MCP 工具镜像和 hooks 换成新配置（reload 不会让它们丢工具）；但它们已经能派生的嵌套子代理清单（`toolFilter` + `maxDepth` 决定的那些）保持 reload 前的样子，新派生的才用新配置
-4. **带名字的 `reload mcp` 清不掉已删除的服务器**：从配置里删掉一个服务器后，它的工具和状态行会消失，但它注册的 prompt 段落（服务器说明）要全量 `reload` 才彻底移除。删服务器后建议直接 `/project-config reload`
+3. **正在跑的子代理会被迁移**：它们的 MCP 工具和 hooks 换到新挂载；重建的服务器如果是按需模式，需要重新加载所选工具。已经能派生的嵌套子代理清单（`toolFilter` + `maxDepth` 决定的那些）保持 reload 前的样子，新派生的才用新配置
+4. **删掉服务器后用 `/project-config reload mcp`**：带名字的命令用于重建配置中仍存在的那一台，不用于删除已移出的条目
 5. **子代理工具重挂后旧引用失效**：若某次调用正持有 reload 前的工具句柄，拿到的是过期定义
 6. **`reload subagents` 不重读子代理会话**：已经在跑的嵌套子代理会话继续用它自己的挂载
 
@@ -569,21 +535,21 @@ persona 文件的 frontmatter 只用来提供 `description`（省略配置里的
 |---|---|
 | 子代理、命令、MCP 都没出现 | `/project-config`：是否读到了 `settings.yml`、工作区根是不是你以为的那个目录 |
 | `settings.local.yml` 没生效 | 有没有 `settings.yml`（可以是空的）；`/project-config` 的「配置文件」一行有没有列出它；有没有「整份文件已忽略」的 `⚠` |
-| local 覆盖后 MCP 少了字段 | 整条替换，不合并字段：local 那条要写全 |
-| 子代理启动失败 | 看会话里的报错；`toolFilter` 写了不存在的工具名**不会**让它启动失败，只会跳过那条限制 |
+| local 覆盖后 MCP 又全量加载 | local 同名服务器整条替换，不合并字段。把 `toolLoading: on-demand` 和要保留的其他字段写在 local 那条，再 `/project-config reload mcp <名字>`，检查状态中的按需标记 |
+| 子代理启动失败 | 看会话里的报错；`toolFilter` 写了不存在的名字不会单独导致启动失败，区别见 §3「`toolFilter`」 |
 | 子代理没有某个工具，或没有 persona | 工具：`deny` 去掉了 / `allow` 没列；persona：`personaFile` 读到了没有（`/project-config`） |
-| 子代理里没有某个工具 | 它的 `allow` 没列出来；MCP 工具要写全名 |
+| 子代理里没有某个 MCP 工具 | 先看该代理的按需目录：有名字但尚无参数定义是正常的，加载后下一步可用。目录也没有则检查该代理 `allow` / `deny` 的完整公开名，以及是否禁了加载器 |
 | 子代理派不出下层子代理 | §3「子代理再派项目子代理」两个条件 |
 | `agentOptions` 那条被跳过 | 未知键、空对象 `{}`、`provider`/`model` 只写一个、`maxTokens` 不是正整数——`/project-config` 的 `⚠` 会写明是哪一条 |
 | 子代理启动时报 `does not support reasoning effort "x"` | `agentOptions.reasoningEffort` 写了该模型没声明的档位。改模型支持的值，或去掉这一项 |
 | 子代理启动时报 `has no configured model` | `agentOptions` 里的 `provider`/`model` 组合不存在。确认那个 provider 下确实有这个模型 |
 | 配了 `agentOptions` 但看起来没生效 | `/project-config` 只能证明配置读进去了。要确认得跑一次子代理，解压它的会话日志看 `request/header` 里的 `data.header.config.reasoningEffort`（§3「agentOptions」） |
 | 警告里出现「未知字段 backgroundMode」 | v0.4.0 起该字段已删除（DSH 不再支持前台/后台切换）。从配置里删掉这一行即可，条目本来就在正常加载 |
-| MCP「跳过」 | 缺环境变量、`cwd` 不合法，或 `reconnect` 写错。`reload mcp <名字>` 对它无效（没有连接对象）；`/project-config reload mcp`（不带名字）会重读配置并重新解析，改对 `cwd` / `reconnect` 后能用它恢复；缺环境变量要重启 DSH |
+| MCP「跳过」或条目有 `⚠` | 看告警给出的字段，检查所需环境变量、`cwd`、重连策略和加载模式等。改对配置后 `/project-config reload mcp`；改了系统环境变量需重启 DSH |
 | MCP「连接失败」「重试中」 | 看后面的原因；stdio 先在终端里用同样的 `command` / `args` 跑一下。修好后 `/project-config reload mcp <名字>` |
-| MCP「连接失败 — tool registration failed: … already registered」 | 有同名工具：换一个 `serverName`，或去掉另一边的同名服务器 |
-| MCP「无响应」 | 服务器连续 3 次没回 ping。先确认它是不是在跑长任务（同步阻塞的实现会这样，跑完就恢复）；确实卡死了就 `/project-config reload mcp <名字>`。**注意重连会中断正在跑的调用** |
-| stdio 子进程很多 | 每个打开过的主会话一个，直到 DSH 退出或会话被删除（§5「连接什么时候断开」） |
+| MCP 工具重名或看不到服务端自己的 `load_tools` | 同一项目配置不要重复 `serverName`。若服务端有业务工具叫 `load_tools`，使用 `eager` 才能直接调用它 |
+| HTTP 显示已连接但调用超时，或 stdio 提示「无响应」 | HTTP 没有插件定时探测；stdio 的提示只表示连续三次后台检查没有回应。确认服务器是否卡住或正执行长任务；必要时 `/project-config reload mcp <名字>`，会中断正在跑的调用 |
+| stdio 子进程很多 | 不同主会话分别建立连接；切换 `on-demand` 不会延迟启动或合并进程（§5「状态、重载与释放」） |
 | hook 不触发 | 事件名、matcher 写法；标「—」的事件不能写 matcher |
 | hook 应拦截却没拦 | 退出码必须正好是 2；或 JSON 写在 stdout 且退出码为 0 |
 

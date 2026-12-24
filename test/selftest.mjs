@@ -20,6 +20,10 @@ if (!PACKAGES || !fs.existsSync(PACKAGES)) {
 const anchor = pathToFileURL(path.join(PACKAGES, '__anchor__.js')).href;
 registerHooks({
   resolve(specifier, context, next) {
+    // A second copy of dsh-scope or Cordis has different scope tags from the running Host.
+    if (specifier.startsWith('@deepseek-ai/') && specifier !== '@deepseek-ai/dsh-hook-protocol') {
+      return next(specifier, { ...context, parentURL: anchor });
+    }
     try { return next(specifier, context); } catch (error) {
       if (/^[@a-z]/i.test(specifier) && !specifier.startsWith('node:')) return next(specifier, { ...context, parentURL: anchor });
       throw error;
@@ -31,12 +35,16 @@ const { parseSettings, expandVars, splitPersona } = await import('../lib/setting
 const { loadProjectSettings: loadSettings, mergeSettings } = await import('../lib/project-settings.js');
 const { findRoot, checkTarget } = await import('../lib/workspace.js');
 const { admits, applyChildRole, officialFilter, interceptTools, rosterText } = await import('../lib/features/subagents.js');
-const { McpHub, resolveServerConfig } = await import('../lib/features/mcp.js');
+const { resolveServerConfig } = await import('../lib/features/mcp.js');
 const { mountHooks, validateHookMatchers, forwardExitCode } = await import('../lib/features/hooks.js');
 const { normalizeResult, loadHandler } = await import('../lib/features/commands.js');
 const { rewriteRoots, patchSkillRoots, installInstructionsMarker, MARKER } = await import('../lib/isolation.js');
 const { statusText, mcpStateText } = await import('../lib/status.js');
-const { createLog } = await import('../lib/log.js');
+const { testRuntime, scopedAgent, fixturePath, runMcpTests, stderrWorker, waitFor } = await import('./mcp-test.mjs');
+if (process.argv[2] === '--stdio-stderr') {
+  await stderrWorker(testTemp);
+  process.exit(0);
+}
 const { setLocaleSource, lang } = await import('../lib/locale.js');
 const { TEXT } = await import('../lib/text.js');
 let uiLang = 'zh';
@@ -88,17 +96,6 @@ function fakeMcp() {
     return c;
   };
   return f;
-}
-
-/** Minimal agent-scope stand-in for McpHub.startIn. */
-function fakeScope() {
-  const scope = { sections: [], resources: [], registeredTools: new Map() };
-  scope.tools = { register: (d) => { scope.registeredTools.set(d.name, d); return () => scope.registeredTools.delete(d.name); } };
-  scope.inject = (deps, fn) => {
-    if (deps[0] === 'mcpResources') fn({ mcpResources: { register: (name) => { scope.resources.push(name); } } });
-    if (deps[0] === 'systemPrompt') fn({ systemPrompt: { section: (s) => scope.sections.push(s), getSectionOrder: () => 3000 } });
-  };
-  return scope;
 }
 
 /** The official client's internal name rule, loaded from its module source for comparison. */
@@ -477,33 +474,13 @@ hooks:
   truthy('redact: scheme kept', cleaned.includes('Bearer ***') || cleaned.includes('***'));
   check('redact: short values ignored', secretsOf({ headers: { A: 'x' } }), []);
 
-  // a real hub + connection, with a client whose errors quote the resolved url and token
-  const logFile = path.join(tmp, 'secret.log');
-  const log = createLog(logFile);
-  const hub = new McpHub(log, '[w:1]');
-  const port = 45678;
-  const entry = { serverName: 'knot', transport: 'streamable-http', url: `http://127.0.0.1:${port}/mcp?token=\${PCFG_TEST_Q}`, headers: { Authorization: `Bearer ${SECRET}` }, reconnect: { enabled: false } };
-  let seenConfig;
-  const fake = fakeMcp();
-  fake.connectError = (config) => new Error(`HTTP POST ${config.url} failed: 401 ${config.headers.Authorization}; server said: bad token ${SECRET}`);
-  await hub.startIn(fakeScope(), [entry], (e) => resolveServerConfig(e, tmp, async () => ({ ok: false }), { PCFG_TEST_Q: `${SECRET}q` }),
-    { transportFactory: (config) => { seenConfig = config; return fake.transportFactory(config); }, clientFactory: fake.clientFactory });
-  check('secrets: connection got real values', [seenConfig.headers.Authorization, seenConfig.url.endsWith(`${SECRET}q`)], [`Bearer ${SECRET}`, true]);
-  const summary = hub.summary();
-  const status = inLang('en', () => statusText({ root: tmp, file: 'F', ok: true, warnings: [], subagentSpecs: [],
-    settings: { subagents: [], commands: [], mcp: [entry], hooks: {} }, hub, stats: { runs: 0, failures: 0 } }, { logFile }));
-  const logText = fs.readFileSync(logFile, 'utf8');
-  check('secrets: server failed', summary[0].status, 'failed');
-  truthy('secrets: something was logged', logText.length > 0);
-  check('secrets: not in log', logText.includes(SECRET), false);
-  check('secrets: not in status', status.includes(SECRET), false);
-  check('secrets: url not in log or status', [logText.includes(`127.0.0.1:${port}`), status.includes(`127.0.0.1:${port}`)], [false, false]);
-  await hub.disposeAll();
 }
+
+await runMcpTests({ tmp, check, truthy, inLang });
 
 // ---------------------------------------------------------------- MCP connection: real state, reconnect
 {
-  const { McpConnection, publicToolName, resolveReconnectPolicy, isConnectionError } = await import('../lib/features/mcp-connection.js');
+  const { StdioConnection, publicToolName, resolveReconnectPolicy, isConnectionError } = await import('../lib/features/mcp-stdio.js');
   const { publicToolName: officialName } = await officialInternals();
   // tool names identical to the official client
   for (const [srv, raw] of [['knot', 'search'], ['k', 'a.b/c'], ['server', 'x'.repeat(80)], ['s-1', 'ok_name']]) {
@@ -522,7 +499,7 @@ hooks:
   const fire = async () => { const t = timers.shift(); now = t.at; t.fn(); await settle(); };
   const fake = fakeMcp();
   const registered = new Map();
-  const conn = new McpConnection({ serverName: 'k', transport: 'streamable-http', url: 'http://h/mcp' }, {
+  const conn = new StdioConnection({ serverName: 'k', transport: 'stdio', command: 'x' }, {
     ctx: {}, register: (d) => { registered.set(d.name, d); return () => registered.delete(d.name); }, log: quietLog, ...clock,
     transportFactory: fake.transportFactory, clientFactory: fake.clientFactory,
   });
@@ -620,14 +597,14 @@ hooks:
   // 11. reconnect disabled
   const fake2 = fakeMcp();
   fake2.connectError = () => new Error('nope');
-  const c2 = new McpConnection({ serverName: 'd', transport: 'stdio', command: 'x', reconnect: { enabled: false } }, { ctx: {}, register: () => () => {}, log: quietLog, ...clock, transportFactory: fake2.transportFactory, clientFactory: fake2.clientFactory });
+  const c2 = new StdioConnection({ serverName: 'd', transport: 'stdio', command: 'x', reconnect: { enabled: false } }, { ctx: {}, register: () => () => {}, log: quietLog, ...clock, transportFactory: fake2.transportFactory, clientFactory: fake2.clientFactory });
   await c2.start();
   check('conn: reconnect disabled -> failed at once', [c2.status().state, c2.status().error], ['failed', 'nope']);
   // stdio stderr tail is part of the reason
   const fake3 = fakeMcp();
   fake3.stderrText = 'line1\nError: missing API key\n';
   fake3.connectError = () => Object.assign(new Error('Connection closed'), { code: 'CONNECTION_CLOSED' });
-  const c3 = new McpConnection({ serverName: 's', transport: 'stdio', command: 'x', reconnect: { enabled: false } }, { ctx: {}, register: () => () => {}, log: quietLog, ...clock, transportFactory: fake3.transportFactory, clientFactory: fake3.clientFactory });
+  const c3 = new StdioConnection({ serverName: 's', transport: 'stdio', command: 'x', reconnect: { enabled: false } }, { ctx: {}, register: () => () => {}, log: quietLog, ...clock, transportFactory: fake3.transportFactory, clientFactory: fake3.clientFactory });
   await c3.start();
   check('conn: stdio stderr tail in reason', c3.status().error, 'Connection closed | stderr: line1 / Error: missing API key');
   // a tool name the scope already holds: failed at once, no retry, child closed
@@ -635,7 +612,7 @@ hooks:
   fake4.tools = [{ name: 'echo', inputSchema: { type: 'object' } }];
   let tx4;
   const timersBefore = timers.length;
-  const c4 = new McpConnection({ serverName: 'dup', transport: 'stdio', command: 'x' }, {
+  const c4 = new StdioConnection({ serverName: 'dup', transport: 'stdio', command: 'x' }, {
     ctx: {}, register: (d) => { throw new Error(`tool "${d.name}" is already registered in this scope`); }, log: quietLog, ...clock,
     transportFactory: (config) => (tx4 = fake4.transportFactory(config)), clientFactory: fake4.clientFactory,
   });
@@ -653,35 +630,38 @@ hooks:
   check('conn: dispose -> stopped, tools removed, no timers', [conn.status().state, registered.size, timers.length], ['stopped', 0, 0]);
   await c2.dispose(); await c3.dispose();
 
-  // hub: reconnect by name / all-not-connected, summary text
-  const fakeH = fakeMcp();
-  fakeH.tools = [{ name: 't', inputSchema: { type: 'object' } }];
-  const hub = new McpHub(quietLog, 't');
-  const scope = fakeScope();
-  let downName = 'b';
-  const factories = {
-    ...clock,
-    transportFactory: (config) => { const t = fakeH.transportFactory(config); t.serverName = config.serverName; return t; },
-    clientFactory: fakeH.clientFactory,
-  };
-  fakeH.connectError = (config) => (config.serverName === downName ? Object.assign(new Error('HTTP 401'), { code: 'CLIENT_HTTP_AUTHENTICATION' }) : undefined);
-  await hub.startIn(scope, [{ serverName: 'a' }, { serverName: 'b' }, { serverName: 'c' }], async (e) => (e.serverName === 'c' ? { error: 'cwd: bad' } : { config: { serverName: e.serverName, transport: 'streamable-http', url: 'http://h/' + e.serverName } }), factories);
-  const sum = () => hub.summary().map((x) => [x.name, x.status, x.detail === undefined ? undefined : inLang('en', () => `${x.detail}`)]);
-  check('hub: summary', sum(), [['a', 'connected', '1 tool'], ['b', 'retrying', 'HTTP 401 (retry 1/10)'], ['c', 'skipped', 'cwd: bad']]);
-  check('hub: instructions + resources registered', [scope.sections.map((x) => x.name), scope.resources], [['mcp:a', 'mcp:b'], ['a', 'b']]);
-  downName = undefined;
-  check('hub: reconnect all -> only not-connected', await hub.reconnect(), ['b']);
-  check('hub: b connected now', sum()[1], ['b', 'connected', '1 tool']);
-  check('hub: reconnect all when all up -> nothing', await hub.reconnect(), []);
-  check('hub: reconnect connected one by name', await hub.reconnect('a'), ['a']);
-  check('hub: unknown name', await hub.reconnect('zz'), undefined);
-  // a skipped server has no connection: reconnect must say so, not pretend it worked
-  let skipErr;
-  try { await hub.reconnect('c'); } catch (e) { skipErr = e; }
-  check('hub: skipped server raises SkippedServer', [skipErr?.name, skipErr?.server, skipErr?.reason], ['SkippedServer', 'c', 'cwd: bad']);
-  check('hub: skipped list', hub.skippedServers(), [{ name: 'c', reason: 'cwd: bad' }]);
+  for (const mode of ['throws', 'no-onclose']) {
+    const stuck = fakeMcp();
+    let spawned = 0;
+    const badClose = new StdioConnection({ serverName: 'cleanup', transport: 'stdio', command: 'x' }, {
+      ctx: {}, register: () => () => {}, log: quietLog, closeTimeoutMs: 30,
+      transportFactory: config => { spawned++; return stuck.transportFactory(config); }, clientFactory: stuck.clientFactory,
+    });
+    await badClose.start();
+    stuck.current.close = async () => { if (mode === 'throws') throw new Error('fixture close refused'); };
+    const first = await Promise.allSettled([badClose.reconnect()]);
+    const last = await Promise.allSettled([badClose.dispose()]);
+    check('stdio: unconfirmed cleanup blocks replacement ' + mode, [first[0].status, last[0].status, spawned], ['rejected', 'rejected', 1]);
+  }
+  {
+    const pending = fakeMcp(), entered = Promise.withResolvers(), listing = Promise.withResolvers();
+    const registered = [];
+    const conn = new StdioConnection({ serverName: 'late', transport: 'stdio', command: 'x' }, {
+      ctx: {}, register: d => { registered.push(d.name); return () => {}; }, log: quietLog,
+      transportFactory: pending.transportFactory, clientFactory: notify => {
+        const client = pending.clientFactory(notify); client.listTools = async () => { entered.resolve(); return listing.promise; }; return client;
+      },
+    });
+    const starting = conn.start();
+    await entered.promise;
+    const closing = conn.dispose();
+    listing.resolve({ tools: [{ name: 'stale', inputSchema: { type: 'object' } }] });
+    await Promise.all([starting, closing]);
+    check('stdio: late tools/list never publishes after dispose', registered, []);
+  }
+
   // per-server state rendering, both languages
-  const root = { hub, origin: { mcp: new Map([['b', 'local']]) } };
+  const root = { hub: { summary: () => [{ name: 'b', status: 'connected', detail: TEXT.tools(1) }] }, origin: { mcp: new Map([['b', 'local']]) } };
   check('mcp state text', [inLang('zh', () => mcpStateText(root, ['b'])), inLang('en', () => mcpStateText(root, ['b']))],
     ['MCP b (local)：✓ 已连接 — 1 个工具', 'MCP b (local): ✓ connected — 1 tool']);
   // reload messages, one language at a time
@@ -733,9 +713,6 @@ hooks:
     'Also changed but not re-mounted: commands\nrun /project-config reload to pick them up',
   ]);
   check('reload: en has no chinese', CJK.test(inLang('en', () => `${TEXT.reloadUnknownPart('x')} ${TEXT.reloadSettingsGone} ${TEXT.reloadMcpUnknown('a', 'b')} ${TEXT.mcpUnresponsive}`)), false);
-  await hub.disposeAll();
-  check('hub: disposeAll stops connections', hub.summary().map((x) => x.status), ['stopped', 'stopped', 'skipped']);
-
   check('mcp state: zh labels', inLang('zh', () => [`${TEXT.mcpState.retrying}`, `${TEXT.mcpState.reconnecting}`, `${TEXT.mcpRetry('X', { n: 2, max: 10 })}`, `${TEXT.tools(1)}`]),
     ['✗ 连接失败，重试中', '⟳ 连接断开，重连中', 'X（第 2/10 次重试）', '1 个工具']);
   check('mcp state: en plural', inLang('en', () => [`${TEXT.tools(0)}`, `${TEXT.tools(1)}`, `${TEXT.tools(2)}`]), ['0 tools', '1 tool', '2 tools']);
@@ -747,7 +724,7 @@ hooks:
 
 // ---------------------------------------------------------------- MCP health check: unresponsive, never dropped
 {
-  const { McpConnection, DEFAULT_HEALTH_CHECK_MS, UNRESPONSIVE_AFTER } = await import('../lib/features/mcp-connection.js');
+  const { StdioConnection, DEFAULT_HEALTH_CHECK_MS, UNRESPONSIVE_AFTER } = await import('../lib/features/mcp-stdio.js');
 
   // A clock that runs the health timer by hand, so the measured delay is exact.
   let now = 0;
@@ -772,7 +749,7 @@ hooks:
   const fake = fakeMcp();
   fake.tools = [{ name: 'echo', inputSchema: { type: 'object' } }];
   const registered = new Map();
-  const conn = new McpConnection({ serverName: 'h', transport: 'streamable-http', url: 'http://h/mcp' }, {
+  const conn = new StdioConnection({ serverName: 'h', transport: 'stdio', command: 'x' }, {
     ctx: {}, register: (d) => { registered.set(d.name, d); return () => registered.delete(d.name); },
     log: quietLog, ...clock, healthCheckMs: DEFAULT_HEALTH_CHECK_MS,
     transportFactory: fake.transportFactory, clientFactory: fake.clientFactory,
@@ -828,47 +805,6 @@ hooks:
   // dispose leaves no timer behind
   await conn.dispose();
   check('health: dispose clears the timer', [conn.status().state, timers.length], ['stopped', 0]);
-
-  // --- hub: an unresponsive server is picked up by reconnect-all ----------
-  let hubNow = 0;
-  const hubTimers = [];
-  const hubClock = {
-    now: () => hubNow,
-    setTimer: (fn, ms) => { const t = { fn, at: hubNow + ms }; hubTimers.push(t); return t; },
-    clearTimer: (t) => { const i = hubTimers.indexOf(t); if (i >= 0) hubTimers.splice(i, 1); },
-  };
-  const fakeHub = fakeMcp();
-  fakeHub.tools = [{ name: 't', inputSchema: { type: 'object' } }];
-  const hub = new McpHub(quietLog, 't');
-  await hub.startIn(fakeScope(), [{ serverName: 'a' }],
-    async (e) => ({ config: { serverName: e.serverName, transport: 'streamable-http', url: 'http://h/' + e.serverName } }),
-    { ...hubClock, transportFactory: fakeHub.transportFactory, clientFactory: fakeHub.clientFactory });
-
-  const hubTick = async () => {
-    const t = hubTimers.shift();
-    if (t === undefined) return;
-    hubNow = t.at;
-    t.fn();
-    await settle();
-  };
-  const sumHub = () => hub.summary().map((x) => [x.name, x.status, x.detail === undefined ? undefined : inLang('en', () => `${x.detail}`)]);
-
-  check('hub health: connected', sumHub(), [['a', 'connected', '1 tool']]);
-
-  fakeHub.pingError = Object.assign(new Error('Request timed out'), { code: 'REQUEST_TIMEOUT' });
-  for (let i = 0; i < 3; i++) await hubTick();
-  check('hub health: shows unresponsive, not connected', sumHub()[0][1], 'unresponsive');
-  truthy('hub health: says the tools are kept', sumHub()[0][2].includes('tools kept'));
-
-  // reconnect-all must include it; before this it would have claimed "all up".
-  check('hub health: reconnect-all takes the unresponsive server', await hub.reconnect(), ['a']);
-  fakeHub.pingError = undefined;
-  check('hub health: back to connected after reconnect', sumHub()[0][1], 'connected');
-
-  // ... and once it is healthy again, reconnect-all has nothing to do.
-  check('hub health: reconnect-all skips a healthy server', await hub.reconnect(), []);
-
-  await hub.disposeAll();
 
   check('health: zh text', inLang('zh', () => `${TEXT.mcpState.unresponsive} — ${TEXT.mcpUnresponsive}`),
     '⚠ 无响应 — 连续 3 次检测没有回应，工具仍在（可以用 /project-config reload mcp 重连）');
@@ -1091,33 +1027,6 @@ truthy('roster: lists names', rosterText([{ entry: { toolName: 'doc' }, descript
   const r4 = await resolveServerConfig({ serverName: 'w', transport: 'streamable-http', url: 'http://h/${P}', headers: { A: 'Bearer ${TOK}' } }, sub, dirTarget, {});
   check('mcp cfg: missing vars listed', [inLang('zh', () => `${r4.error}`), inLang('en', () => `${r4.error}`)], ['环境变量未设置：P, TOK', 'environment variable not set: P, TOK']);
 
-  const hub = new McpHub(quietLog, 't');
-  const rootReg = [];
-  const unregA = hub.track({ name: 'mcp__s__a' }, (d) => { rootReg.push(d.name); return () => rootReg.push(`-${d.name}`); });
-  hub.track({ name: 'mcp__s__b' }, (d) => { rootReg.push(d.name); return () => {}; });
-  const childReg = new Map();
-  let effectDispose;
-  const childCtx = {
-    inject: (deps, fn) => {
-      fn({ tools: { register: (d) => { childReg.set(d.name, d); return () => childReg.delete(d.name); } }, effect: (f) => { effectDispose = f(); } });
-      return { dispose: () => effectDispose() };
-    },
-  };
-  const fiber = hub.mirror(childCtx, { allow: ['mcp__s__a', 'read'] });
-  check('mirror: filtered initial', [...childReg.keys()], ['mcp__s__a']);
-  unregA();
-  await new Promise((r) => queueMicrotask(r));
-  await new Promise((r) => setTimeout(r, 0));
-  check('mirror: removal follows root', [...childReg.keys()], []);
-  hub.track({ name: 'mcp__s__a' }, () => () => {});
-  await new Promise((r) => setTimeout(r, 0));
-  check('mirror: re-added follows root', [...childReg.keys()], ['mcp__s__a']);
-  const open = new Map();
-  const childCtx2 = { inject: (deps, fn) => { let d; fn({ tools: { register: (x) => { open.set(x.name, x); return () => open.delete(x.name); } }, effect: (f) => { d = f(); } }); return { dispose: () => d() }; } };
-  hub.mirror(childCtx2, undefined);
-  check('mirror: no filter gets all', [...open.keys()].sort(), ['mcp__s__a', 'mcp__s__b']);
-  fiber.dispose();
-  check('mirror: dispose cleans up', [childReg.size, hub.mirrors.size], [0, 1]);
 }
 
 // ---------------------------------------------------------------- hooks
@@ -1351,44 +1260,24 @@ check('result: object', normalizeResult({ a: 1 }).text, '{\n  "a": 1\n}');
 
 // ---------------------------------------------------------------- plugin lifecycle (real Cordis, real stdio children)
 {
-  const { Context } = await import('@deepseek-ai/cordis');
   const plugin = await import('../lib/index.js');
   const proj = mk('life');
   const pidDir = mk('life-pids');
-  write(path.join(proj, 'server.mjs'), [
-    "import fs from 'node:fs'; import path from 'node:path';",
-    "fs.writeFileSync(path.join(process.env.PID_DIR, `${process.pid}.pid`), '');",
-    "let buf = ''; const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n');",
-    "process.stdin.on('data', (c) => { buf += c; let i; while ((i = buf.indexOf('\\n')) >= 0) { const l = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (!l) continue; const m = JSON.parse(l); if (m.id === undefined) continue;",
-    "  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: m.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 't', version: '1' } } });",
-    "  else if (m.method === 'tools/list') setTimeout(() => send({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'echo', inputSchema: { type: 'object' } }] } }), 150);",
-    "  else send({ jsonrpc: '2.0', id: m.id, result: {} }); } });",
-    "process.stdin.on('end', () => process.exit(0));",
-  ].join('\n'));
-  write(path.join(proj, '.dsh', 'settings.yml'), `mcp:\n  - serverName: life\n    transport: stdio\n    command: '${process.execPath.replace(/\\/g, '/')}'\n    args: [server.mjs]\n    env: { PID_DIR: '${pidDir.replace(/\\/g, '/')}' }\n`);
+  fs.copyFileSync(fixturePath, path.join(proj, 'server.mjs'));
+  write(path.join(proj, '.dsh', 'settings.yml'), `mcp:\n  - serverName: life\n    transport: stdio\n    command: '${process.execPath.replace(/\\/g, '/')}'\n    args: [server.mjs]\n    env: { LIST_DELAY: '150', PID_DIR: '${pidDir.replace(/\\/g, '/')}' }\n`);
 
-  const root = new Context();
+  const root = await testRuntime();
   const agents = new Map();
   const sessions = new Map();
   root.provide('agents', { list: () => [...agents.values()], get: (id) => agents.get(id) });
   root.provide('sessions', { get: (id) => sessions.get(id) });
-  // one agent: its own scope with its own tool table (a duplicate name throws, as in DSH)
   const makeAgent = (id) => {
-    const tools = new Map();
-    const fiber = root.isolate('tools').plugin({ name: `agent-${id}`, apply: (c) => {
-      c.provide('tools', { register: (d) => {
-        if (tools.has(d.name)) throw new Error(`tool "${d.name}" is already registered in this scope`);
-        tools.set(d.name, d);
-        return () => { if (tools.get(d.name) === d) tools.delete(d.name); };
-      } });
-    } });
     const session = { id, header: { id, cwd: proj }, snapshotEvents: () => [] };
-    const agent = { id, session, ctx: fiber.ctx, status: 'idle', tools };
+    const agent = scopedAgent(root, { id, session, status: 'idle' });
     agents.set(id, agent); sessions.set(id, session);
     return agent;
   };
   const alive = () => fs.readdirSync(pidDir).map((f) => Number.parseInt(f, 10)).filter((pid) => { try { process.kill(pid, 0); return true; } catch { return false; } });
-  const waitFor = async (fn, ms = 10000) => { const end = Date.now() + ms; while (Date.now() < end) { if (fn()) return true; await new Promise((r) => setTimeout(r, 50)); } return fn(); };
   const pluginLog = () => { try { return fs.readFileSync(path.join(testTemp, 'dsh-project-config.log'), 'utf8'); } catch { return ''; } };
 
   const a = makeAgent('agent-a');                       // live before the plugin loads
@@ -1427,20 +1316,11 @@ check('result: object', normalizeResult({ a: 1 }).text, '{\n  "a": 1\n}');
 
 // ---------------------------------------------------------------- /project-config reload (real Cordis, real MCP child, real subagent tools)
 {
-  const { Context, Service } = await import('@deepseek-ai/cordis');
+  const { Service } = await import('@deepseek-ai/cordis');
   const plugin = await import('../lib/index.js');
   const proj = mk('reload');
   const pidDir = mk('reload-pids');
-  write(path.join(proj, 'server.mjs'), [
-    "import fs from 'node:fs'; import path from 'node:path';",
-    "fs.writeFileSync(path.join(process.env.PID_DIR, `${process.pid}.pid`), '');",
-    "let buf = ''; const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n');",
-    "process.stdin.on('data', (c) => { buf += c; let i; while ((i = buf.indexOf('\\n')) >= 0) { const l = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (!l) continue; const m = JSON.parse(l); if (m.id === undefined) continue;",
-    "  if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: m.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 't', version: '1' } } });",
-    "  else if (m.method === 'tools/list') send({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'echo', inputSchema: { type: 'object' } }] } });",
-    "  else send({ jsonrpc: '2.0', id: m.id, result: {} }); } });",
-    "process.stdin.on('end', () => process.exit(0));",
-  ].join('\n'));
+  fs.copyFileSync(fixturePath, path.join(proj, 'server.mjs'));
   write(path.join(proj, 'a.md'), '---\ndescription: role A\n---\nYou are A.');
   write(path.join(proj, 'b.md'), '---\ndescription: role B\n---\nYou are B.');
   write(path.join(proj, 'cmd.mjs'), 'export default () => "ok";');
@@ -1460,7 +1340,7 @@ check('result: object', normalizeResult({ a: 1 }).text, '{\n  "a": 1\n}');
   const settingsFile = path.join(proj, '.dsh', 'settings.yml');
   write(settingsFile, settingsOf(oneSub('alpha', 'a.md')));
 
-  const root = new Context();
+  const root = await testRuntime();
   const agents = new Map();
   const sessions = new Map();
   root.provide('agents', { list: () => [...agents.values()], get: (id) => agents.get(id) });
@@ -1475,34 +1355,7 @@ check('result: object', normalizeResult({ a: 1 }).text, '{\n  "a": 1\n}');
     },
   });
 
-  // The real `systemPrompt` and `commands` are cordis services: `this.ctx` inside
-  // them is the *calling* ctx (the tracker proxy rebinds it), so `c.effect(...)`
-  // registers against the caller's fiber and a duplicate name throws. A plain
-  // `provide()` object would be a stricter fake: it would survive the caller's
-  // disposal, which is not what DSH does. These subclasses reproduce the real
-  // lifetime — that is what makes the reload tests meaningful.
-  class FakePrompt extends Service {
-    constructor(ctx) {
-      super(ctx, 'systemPrompt')
-      this.sections = new Set()
-    }
-    section(s) {
-      if (this.sections.has(s.name)) throw new Error(`prompt section "${s.name}" is already registered in this scope`)
-      return this.ctx.effect(() => {
-        this.sections.add(s.name)
-        return () => this.sections.delete(s.name)
-      }, `section ${s.name}`)
-    }
-    context() {
-      return () => {}
-    }
-    getSectionOrder() {
-      return 2800
-    }
-    getContextOrder() {
-      return 0
-    }
-  }
+  // Mirror the command service's per-agent effect ownership. MCP uses the real tools and prompt services.
   class FakeCommands extends Service {
     constructor(ctx) {
       super(ctx, 'commands')
@@ -1517,44 +1370,20 @@ check('result: object', normalizeResult({ a: 1 }).text, '{\n  "a": 1\n}');
     }
   }
 
-  // An agent scope that satisfies what mountSubagentTools injects: tools,
-  // subagents, systemPrompt, sessionProjections. The `subagents` provider is the
-  // minimum dsh-tool-subagent's apply() needs (presets unconfigured, provider present).
+  root.provide('subagents', {
+    getProvider: () => ({ name: 'fake', capabilities: { agentOptions: true, depthLimit: true }, inheritsParentContext: false }),
+    resolveMaxDepth: () => undefined,
+  });
   const makeAgent = (id, header = {}) => {
-    const tools = new Map();
-    const fiber = root
-      .isolate('tools')
-      .isolate('systemPrompt')
-      .isolate('subagents')
-      .isolate('sessionProjections')
-      .isolate('commands')
-      .plugin({
-        name: `agent-${id}`,
-        apply: (c) => {
-          c.provide('tools', {
-            register: (d) => {
-              if (tools.has(d.name)) throw new Error(`tool "${d.name}" is already registered in this scope`);
-              tools.set(d.name, d);
-              return () => { if (tools.get(d.name) === d) tools.delete(d.name); };
-            },
-            get: (name) => tools.get(name),
-          });
-          new FakePrompt(c);
-          new FakeCommands(c);
-          c.provide('subagents', {
-            getProvider: () => ({ name: 'fake', capabilities: { agentOptions: true, depthLimit: true }, inheritsParentContext: false }),
-            resolveMaxDepth: () => undefined,
-          });
-          c.provide('sessionProjections', { register: () => () => {} });
-        },
-      });
     const session = { id, header: { id, cwd: proj, ...header }, snapshotEvents: () => [] };
-    const agent = { id, session, ctx: fiber.ctx, tools, commands: () => fiber.ctx.get('commands')?.entries ?? new Map() };
+    const agent = scopedAgent(root, { id, session });
+    const ctx = agent.ctx = agent.ctx.isolate('commands');
+    new FakeCommands(ctx);
+    agent.commands = () => ctx.get('commands')?.entries ?? new Map();
     agents.set(id, agent); sessions.set(id, session);
     return agent;
   };
   const alive = () => fs.readdirSync(pidDir).map((f) => Number.parseInt(f, 10)).filter((pid) => { try { process.kill(pid, 0); return true; } catch { return false; } });
-  const waitFor = async (fn, ms = 10000) => { const end = Date.now() + ms; while (Date.now() < end) { if (fn()) return true; await new Promise((r) => setTimeout(r, 50)); } return fn(); };
   const pluginLog = () => { try { return fs.readFileSync(path.join(testTemp, 'dsh-project-config.log'), 'utf8'); } catch { return ''; } };
 
   const a = makeAgent('reload-a');

@@ -2,14 +2,14 @@
 
 从工作区的 `.dsh/settings.yml` 为 DSH 加载项目级的子代理、命令、MCP 服务器和 hooks。
 
-DSH 自带的只读取项目里的 `AGENTS.md` 和 `.dsh/skills/`；子代理、命令、MCP、hooks 只能在全局配置，没法跟着项目走。
+DSH 会读取项目里的 `AGENTS.md` 和 `.dsh/skills/`，但全局 MCP 管理器不读取项目的服务器清单。本插件让 MCP、子代理、命令和 hooks 的配置跟着项目走。
 
 ## 安装
 
 适用于 DSH `>=0.3.0-rc.5 <0.4.0-0`；在 `0.3.0-rc.5` 上验证。
 
 ```sh
-dsh plugin --profile desktop add github:RicardoYan/dsh-project-config#v0.5.8
+dsh plugin --profile desktop add github:RicardoYan/dsh-project-config#v0.6.0
 ```
 
 Web 端把 `desktop` 换成你的 profile 名（一般是 `web`）。装完重启 DSH。
@@ -19,6 +19,8 @@ Web 端把 `desktop` 换成你的 profile 名（一般是 `web`）。装完重�
 ## 配置
 
 完整字段、hook 输入输出、从 Claude Code 迁移、常见坑和排查：**[docs/settings.md](docs/settings.md)**。
+
+**从 v0.6.0 起**，可按服务器设置 `toolLoading: on-demand`，减少首轮请求携带的工具定义；不改配置仍按 `eager` 全量加载。v0.5.8 不识别这项配置。
 
 在工作区根目录放 `.dsh/settings.yml`（工作区 = 从会话目录往上最近的含 `.dsh/settings.yml` 或 `.git` 的目录）：
 
@@ -37,6 +39,7 @@ mcp:
     transport: stdio
     command: npx
     args: ['-y', '@modelcontextprotocol/server-github']
+    toolLoading: on-demand               # 先列工具名和摘要，按需加载参数；省略则保持全量加载
     env: { GITHUB_TOKEN: '${GITHUB_TOKEN}' }   # ${VAR} 取 DSH 进程的环境变量；也可以把 token 明文写进 settings.local.yml
 hooks:
   tools/pre-execute:                   # 还支持 tools/post-execute、agent/pre-step、agent/turn-stopping、agent/created、agent/disposed、subagent/start、subagent/end
@@ -46,7 +49,9 @@ hooks:
 
 - 个人配置（MCP 凭据、自己的 hooks）放 `.dsh/settings.local.yml`，**加进 `.gitignore`**：写法相同，同名条目整条覆盖 `settings.yml` 的，`enabled: false` 去掉 `settings.yml` 的同名条目，hooks 接在后面。只有 `settings.yml` 存在（可以是空文件）时才读取。详见 [docs/settings.md §8](docs/settings.md#8-settingslocalyml个人配置)
 - skill 放 `.dsh/skills/<名字>/SKILL.md`，由 DSH 自己读取
-- 子代理、MCP、hooks 对子代理同样生效；子代理共用主会话的 MCP 连接，按自己的 `toolFilter` 过滤（MCP 工具写全名）
+- 项目 MCP 不注册到全局管理器。HTTP 由 DSH 官方客户端管理；stdio 仍由插件接管子进程的错误输出，防止它未经脱敏直接写入宿主日志。两种传输均支持 `on-demand`：只延后工具定义，不延后连接；代理只看到自己可用的目录，加载后从下一个模型步骤起可调用
+- 若在 `settings.local.yml` 用同名条目覆盖服务器，**在 local 那条也写 `toolLoading: on-demand`**；它整条替换共享配置，不写就回到 `eager`。可用 `/project-config` 查看服务器是否标为按需加载
+- 子代理、MCP、hooks 对子代理同样生效。子代理共用主会话的 MCP 连接，不继承主会话已经加载的工具；`toolFilter` 里写业务工具的完整公开名
 - 子代理再派项目子代理：把对方的名字写进自己的 `allow`，并且对方的 `maxDepth` 要够（`maxDepth` 是它最多能出现在第几层，主会话直接派的是第 1 层）
 - **按子代理指定模型/思考档**用 `agentOptions`：`provider` / `model` / `reasoningEffort` / `maxTokens`，四个都可选。写哪个就指定哪个，没写的继承主会话——只写 `reasoningEffort` 就只改思考档，模型跟着主会话；要指定模型则 `provider` 和 `model` 必须一起写。详见 [docs/settings.md §3](docs/settings.md#agentoptions)
 - 预设继承的 `subagent` 和 `list_subagent_models` 也受 `toolFilter` 限制；嵌套层数仍由 DSH 的子代理层数上限控制
@@ -72,15 +77,15 @@ hooks:
 
 ## reload 的风险
 
-1. **`reload`（不带参数）会让全部 MCP 服务器重连，正在跑的 MCP 调用会被中断**（拿到 `Connection closed`）。长任务期间不要执行
+1. **重建连接会中断该服务器上正在进行的调用**；若旧连接未确认关闭或清理失败，不在同一主会话启动替代连接。`reload`（不带参数）会影响全部项目 MCP，长任务期间不要执行
 2. **钩子计数会归零**：`/project-config` 里的「已运行 N 次」统计的是当前挂着的 hooks，重挂后从头算
-3. **正在跑的子代理会被迁移**：它们的 MCP 工具镜像和 hooks 换成新配置（reload 不会让它们丢工具）；但它们已经能派生的嵌套子代理清单（`toolFilter` 决定的那些）保持 reload 前的样子，新派生的才用新配置
-4. **`reload mcp <名字>` 删不出配置项**：从配置里删掉的服务器，工具和状态行会消失，但它注册的 prompt 段落要 `reload`（不带参数）才彻底清掉。这也意味着删服务器后建议直接全量 reload
+3. **正在跑的子代理会被迁移**：它们的 MCP 工具和 hooks 换到新挂载；按需工具在连接重建后需要重新加载。已经能派生的嵌套子代理清单保持 reload 前的样子，新派生的才用新配置
+4. **删掉服务器后用 `/project-config reload mcp`**，不用重挂其他类型。带名字的命令只用于重建配置中仍存在的服务器
 5. **子代理工具重挂后旧引用失效**：若某次调用正持有 reload 前的工具句柄，拿到的是过期定义
 
 ## 注意
 
-- 插件依赖 DSH 内部接口（agent 事件、`dsh-tool-subagent`、`dsh-mcp-client` 的工具定义、DSH 自带的 MCP SDK `@modelcontextprotocol/client`、`dsh-hook-protocol`、`dsh-skill-filesystem`、`dsh-agent-instructions`）；跨版本线前先核对兼容范围。
+- 插件依赖 DSH 接口（agent 事件、`dsh-tool-subagent`、`dsh-mcp-client` 的 `McpClientHost`、DSH 自带的 MCP SDK、`dsh-hook-protocol`、`dsh-skill-filesystem`、`dsh-agent-instructions`）；跨版本线前先核对兼容范围。
 - 装上或卸下本插件后，已有会话继续时会多收到一份完整的 AGENTS.md（只一次）
 - 改了 `settings.yml` 或 `settings.local.yml`：新开的会话生效；当前会话发 `/project-config reload` 也行（见上方风险）
 - hooks 的 `command` 由 DSH 的 shell 执行：Windows 上是 PowerShell，带引号的程序路径前要加 `&`，如 `& "C:/Program Files/nodejs/node.exe" check.mjs`
