@@ -6,10 +6,10 @@ DSH 自带的只读取项目里的 `AGENTS.md` 和 `.dsh/skills/`；子代理、
 
 ## 安装
 
-适用于 DSH `>=0.3.0-rc.4 <0.4.0-0`；在 `0.3.0-rc.4` 上验证。
+适用于 DSH `>=0.3.0-rc.5 <0.4.0-0`；在 `0.3.0-rc.5` 上验证。
 
 ```sh
-dsh plugin --profile desktop add github:RicardoYan/dsh-project-config#v0.5.7
+dsh plugin --profile desktop add github:RicardoYan/dsh-project-config#v0.5.8
 ```
 
 Web 端把 `desktop` 换成你的 profile 名（一般是 `web`）。装完重启 DSH。
