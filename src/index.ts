@@ -6,10 +6,10 @@
  * Everything a workspace configures is loaded and run as soon as a session
  * starts there; nothing asks first.
  *
- * DSH interfaces relied on (@deepseek-ai/dsh 0.3.x):
+ * DSH interfaces relied on (@deepseek-ai/dsh 0.4.x):
  * - `agent/created` (serial, scoped carrier), `agent/disposed`, `agent.runMaintenance()`
- * - `session/disposed`: a deleted session leaves the store but its agent stays
- *   live until DSH exits (no `agent/disposed`), so it is released on this event
+ * - `session/disposed`: also release the mount if the Session leaves the
+ *   store separately from its Agent; native deletion releases the Agent
  * - everything is mounted on `agent.ctx`, which the plugin fiber does not own:
  *   the plugin releases every mount itself when it is unloaded
  * - session header fields `cwd`, `origin: 'subagent'`, `parentSession`, `delegationDepth`
@@ -487,8 +487,7 @@ export async function apply(ctx: Context): Promise<void> {
   }
 
   // ------------------------------------------------------------ lifecycle
-  // A session removed from the store (session deleted) keeps its agent until DSH
-  // exits; such an agent is no longer a session for this plugin.
+  // Only the Agent attached to this exact live Session can own the mount.
   function isLive(agent: AgentLike): boolean {
     const sessions = ctx.get('sessions') as
       | { get(id: string): { readonly header?: unknown } | undefined }
@@ -574,9 +573,7 @@ export async function apply(ctx: Context): Promise<void> {
     void release(m as Mount)
   }) as never)
 
-  // Deleting a session (e.g. dsh-session-purge) removes it from the session
-  // store without disposing its agent, which stays live until DSH exits:
-  // release its MCP connections, tools and hooks now.
+  // Fallback when a Session leaves the store while its Agent is still registered.
   ctx.on('session/disposed', ((session: { id?: string } | undefined) => {
     const agents = ctx.get('agents') as { get(id: string): AgentLike | undefined } | undefined
     const agent = session?.id === undefined ? undefined : agents?.get(session.id)

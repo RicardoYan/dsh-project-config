@@ -1289,7 +1289,7 @@ check('result: object', normalizeResult({ a: 1 }).text, '{\n  "a": 1\n}');
   truthy('life: a delayed tools/list is ready before creation releases the first step', b.tools.has('mcp__life__echo'));
   check('life: one child per session', (await waitFor(() => alive().length === 2)) && alive().length, 2);
 
-  // deleting a session: it leaves the store, its agent stays live, no agent/disposed
+  // A store-only removal must also release the mount if the Agent is still registered.
   sessions.delete(b.id);
   root.emit('session/disposed', b.session);
   truthy('life: deleted session -> tools removed', await waitFor(() => !b.tools.has('mcp__life__echo')));
@@ -1309,9 +1309,18 @@ check('result: object', normalizeResult({ a: 1 }).text, '{\n  "a": 1\n}');
   await new Promise((r) => setTimeout(r, 300));
   check('life: reload -> deleted session not mounted', [b.tools.size, alive().length], [0, 1]);
   check('life: reload -> no name clash', pluginLog().includes('already registered'), false);
+
+  // Native deletion releases the Agent before detaching its Session. Do not
+  // depend on agents.get(id) surviving until the later session/disposed event.
+  agents.delete(a.id);
+  root.emit('agent/disposed', { agent: a });
+  sessions.delete(a.id);
+  root.emit('session/disposed', a.session);
+  truthy('life: paired disposal releases project tools', await waitFor(() => !a.tools.has('mcp__life__echo')));
+  truthy('life: paired disposal closes its MCP process', await waitFor(() => alive().length === 0));
   await fiber.dispose();
   check('life: second unload -> no child left', (await waitFor(() => alive().length === 0)) && alive().length, 0);
-  for (const ag of agents.values()) await ag.ctx.fiber.dispose();
+  for (const ag of [a, b]) await ag.ctx.fiber.dispose();
 }
 
 // ---------------------------------------------------------------- /project-config reload (real Cordis, real MCP child, real subagent tools)

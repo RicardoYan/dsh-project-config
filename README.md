@@ -6,10 +6,10 @@ DSH 会读取项目里的 `AGENTS.md` 和 `.dsh/skills/`，但全局 MCP 管理�
 
 ## 安装
 
-适用于 DSH `>=0.3.0-rc.5 <0.4.0-0`；在 `0.3.0-rc.5` 上验证。
+`0.6.1` 适用于 DSH `>=0.4.0-rc.1 <0.5.0-0`。安装已发布版本：
 
 ```sh
-dsh plugin --profile desktop add github:RicardoYan/dsh-project-config#v0.6.0
+dsh plugin --profile desktop add "github:RicardoYan/dsh-project-config#v0.6.1"
 ```
 
 Web 端把 `desktop` 换成你的 profile 名（一般是 `web`）。装完重启 DSH。
@@ -22,7 +22,7 @@ Web 端把 `desktop` 换成你的 profile 名（一般是 `web`）。装完重�
 
 **从 v0.6.0 起**，可按服务器设置 `toolLoading: on-demand`，减少首轮请求携带的工具定义；不改配置仍按 `eager` 全量加载。v0.5.8 不识别这项配置。
 
-在工作区根目录放 `.dsh/settings.yml`（工作区 = 从会话目录往上最近的含 `.dsh/settings.yml` 或 `.git` 的目录）：
+在项目根目录放 `.dsh/settings.yml`（从会话的起始目录往上，取最近含 `.dsh/settings.yml` 或 `.git` 的目录）。多目录工作区不会自动加载或合并其余目录的配置：
 
 ```yaml
 subagents:

@@ -1,4 +1,4 @@
-// MCP integration: actual rc.5 services, native tool steps and loopback transports, no Desktop profile or LLM.
+// MCP integration: actual Host services, native tool steps and loopback transports, no Desktop profile or LLM.
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
